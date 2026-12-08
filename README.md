@@ -27,33 +27,36 @@ macOS build on iOS. CyPort-Android is a separate implementation for Android: see
 
 ## Status
 
-Experimental, and developed and tested on a single phone: **OPPO K13 Turbo Pro** (Snapdragon 8s Gen 4, Adreno 825,
-Android 16, 12 GB RAM, not rooted). On that phone:
+Experimental **Arm Mali-G925** fork of [CyPort-Android](https://github.com/K1rAQu/CyPort-Android), specifically tailored and tested for the **Xiaomi 15T Pro** (MediaTek Dimensity 9400+, **Arm Mali-G925-Immortalis MC12**, 12 GB RAM, Android 17 / HyperOS, not rooted).
 
-- the base game and **Phantom Liberty** start, saves load, and the world is playable, at roughly 15-30 fps depending
-  on settings, resolution and heat;
-- it works on Qualcomm's own Vulkan driver and on Mesa Turnip drivers installed through the launcher.
+All Snapdragon / Adreno / Turnip / KGSL / SGSR2 code has been removed in favor of a pure Mali-G925 Vulkan 1.3 path:
 
-Other Snapdragon / Adreno phones may work. Other GPUs (Mali, Xclipse, PowerVR) have not been tried. Expect bugs,
-long first starts while shaders compile, and heat.
+- Specialized per-family `BCn` compute decoders (`s3tc`, `rgtc`, `bc6h`, `bc7`) for fast Mali pipeline compilation.
+- `RelaxedPrecision` FP16 ALU pass across fragment and compute shaders (`"fs cs"`).
+- Tightened `[8 GiB, 512 GiB)` BDA pointer guard and signed GEP offset handling (`kShaderCacheVersion = 48`).
+- `VK_KHR_push_descriptor` UBO constant buffers, `VK_EXT_load_store_op_none` TBDR tile load/writeback skipping, and pinned low-memory Global Illumination overrides.
+
+## Credits
+
+- **Original project:** [CyPort-Android](https://github.com/K1rAQu/CyPort-Android) by K1rAQu — the Mach-O loader, Darwin/ObjC runtime, Metal → Vulkan layer, AIR → SPIR-V translator, and Android launcher.
+- **Inspiration & reference:** [CyPort](https://github.com/Thijs2004/CyPort) by Thijs2004.
+- **Third-party libraries & notices:** See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Features
 
 - Mach-O loader and Darwin / Objective-C runtime for the game binary (no `dyld`, no Darwin kernel).
 - Metal → Vulkan translation, with an AIR → SPIR-V shader translator and a persistent pipeline cache.
-- Output upscaling with **AMD FSR 1** or **Snapdragon GSR 1**, a render-resolution setting and a widescreen mode.
+- Output upscaling with **AMD FSR 1**, a render-resolution setting (720p default) and a widescreen mode.
 - The game's own upscalers: **AMD FSR 3** is added to the game's Resolution Scaling menu (the default on the first
-  run, quality "Quality"), and the game's **MetalFX** upscaler runs either on the port's own implementation or on
-  **Snapdragon GSR 2**.
+  run, quality "Quality"), and the game's **MetalFX** upscaler runs on the port's own Vulkan implementation.
 - Frame generation:
   - the game's own **AMD FSR 3** frame generation (with Resolution Scaling = AMD FSR 3);
   - the game's own **MetalFX Frame Interpolation** option, reimplemented on Vulkan;
   - **LSFG** (Lossless Scaling frame generation), using the shaders from *your own* `Lossless.dll`;
   - while any of them runs, the app asks the display for its fastest refresh rate.
-- Custom Vulkan drivers: install Mesa Turnip or Qualcomm driver packages (adrenotools `.zip`) from the launcher.
 - Optional ray tracing through Vulkan ray query, on drivers that expose it (experimental).
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame
-  generation, FPS limit, CPU core selection, GPU Turbo, low latency, Android ADPF hints.
+  generation, FPS limit, CPU core selection, low latency, Android ADPF hints.
 - On-screen gamepad, plus USB / Bluetooth controllers.
 - An offline GOG Galaxy shim, so the game and its DLC start without the GOG client.
 - English interface by default, Russian available (the EN / RU switch at the top of the launcher).
