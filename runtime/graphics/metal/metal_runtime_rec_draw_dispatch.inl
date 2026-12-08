@@ -665,7 +665,7 @@ bool check_surfel_gi_dispatch(const CypMTLComputeCommandEncoder* enc, uint32_t g
     // times, not on every dispatch; the guard then lets the dispatch run, as it always did.
     static std::atomic<uint64_t> s_unreadable{0};
     bool log_it = num_lights > 16384u ||
-                  (g_debug_opts.perf_diagnostics && s_logs.fetch_add(1, std::memory_order_relaxed) < 8);
+                  (g_bc_forensic && s_logs.fetch_add(1, std::memory_order_relaxed) < 8);
     uint64_t n_unreadable = 0;
     if (!ok) {
         n_unreadable = s_unreadable.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -684,9 +684,9 @@ bool check_surfel_gi_dispatch(const CypMTLComputeCommandEncoder* enc, uint32_t g
             g_53f4_last_tex_id.store(tex_id, std::memory_order_relaxed);
         }
     }
-    // 53F4SLOT: verbose slot/buffer dump only when diagnostics are enabled.
+    // 53F4SLOT: verbose slot/buffer dump only in forensic breadcrumb mode.
     static std::atomic<uint32_t> s_slot_logs{0};
-    if (g_debug_opts.perf_diagnostics && top && s_slot_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
+    if (g_bc_forensic && top && s_slot_logs.fetch_add(1, std::memory_order_relaxed) < 24) {
         auto q = [](uint64_t a) {
             uint64_t v = 0;
             return (a && read_gpu_qword(a, v)) ? v : ~0ULL;

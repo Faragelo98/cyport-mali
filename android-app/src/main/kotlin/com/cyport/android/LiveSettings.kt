@@ -14,16 +14,6 @@ import java.util.Properties
  */
 class LiveSettings {
     /**
-     * Implementation of the game's own MetalFX upscaler (its "MetalFX" resolution scaling; 0.1.237): MTLFX_OURS (the
-     * port's TAAU + RCAS) or MTLFX_SGSR2 (Snapdragon Game Super Resolution 2).
-     */
-    var mtlfxUpscaler = MTLFX_OURS
-    /**
-     * Adreno GPU Turbo: TURBO_OFF, TURBO_MAX_CLOCK (KGSL power constraint, 0.1.236), TURBO_KEEP_AWAKE (KGSL PWRCTRL, the
-     * on / off switch of 0.1.98-0.1.235). Values = gfx::vk::kGpuTurbo* of runtime/graphics/vulkan/gpu_turbo.hpp.
-     */
-    var gpuTurbo = TURBO_OFF
-    /**
      * ADPF performance hint session: ADPF_OFF, ADPF_ON, ADPF_EFFICIENT (on + prefer power efficiency). On by default
      * since 0.1.246 (the player's wish); a saved value is kept.
      */
@@ -107,8 +97,6 @@ class LiveSettings {
 
     fun save(ctx: Context) {
         val p = Properties()
-        p.setProperty(K_MTLFX_UPSCALER, mtlfxUpscaler.toString())
-        p.setProperty(K_GPU_TURBO, gpuTurbo.toString())
         p.setProperty(K_ADPF, adpf.toString())
         p.setProperty(K_LOW_LATENCY, lowLatency.toString())
         p.setProperty(K_UNLOCK_REFRESH, unlockRefresh.toString())
@@ -130,7 +118,7 @@ class LiveSettings {
         val target = file(ctx)
         val tmp = File(target.parentFile, target.name + ".tmp")
         try {
-            tmp.outputStream().use { p.store(it, "CyPort-Android live settings") }
+            tmp.outputStream().use { p.store(it, "cyport-mali live settings") }
             if (!tmp.renameTo(target)) {
                 target.delete()
                 tmp.renameTo(target)
@@ -161,19 +149,6 @@ class LiveSettings {
         const val ADPF_ON = 1
         const val ADPF_EFFICIENT = 2
         val ADPF_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("ON", "ВКЛ"), tr("ECO", "ЭКОНОМ"))
-        const val MTLFX_OURS = 0
-        const val MTLFX_SGSR2 = 1
-        val MTLFX_LABELS get() = listOf(tr("OURS", "НАШ"), "SGSR 2")
-        const val TURBO_OFF = 0
-        const val TURBO_MAX_CLOCK = 1
-        const val TURBO_KEEP_AWAKE = 2
-        val TURBO_LABELS get() = listOf(tr("OFF", "ВЫКЛ"), tr("MAX CLOCK", "МАКС. ЧАСТОТА"), tr("AWAKE", "НЕ СПАТЬ"))
-        /** What the launcher's status box and the HUD say for a GPU Turbo mode ("" = off). */
-        fun turboLabel(mode: Int): String = when (mode) {
-            TURBO_MAX_CLOCK -> tr("MAX CLOCK", "МАКС. ЧАСТОТА")
-            TURBO_KEEP_AWAKE -> tr("AWAKE", "НЕ СПАТЬ")
-            else -> ""
-        }
         const val GAME_FG_AUTO = 0
         const val GAME_FG_CAMERA = 1
         const val GAME_FG_VECTORS = 2
@@ -188,8 +163,6 @@ class LiveSettings {
         val GAME_FG_LABELS get() = listOf("METALFX", tr("CAMERA", "КАМЕРА"), "LSFG")
         fun gameFgIndex(engine: Int): Int = GAME_FG_CHOICES.indexOf(engine).coerceAtLeast(0)
 
-        private const val K_MTLFX_UPSCALER = "mtlfx_upscaler"
-        private const val K_GPU_TURBO = "gpu_turbo"
         private const val K_ADPF = "adpf"
         private const val K_LOW_LATENCY = "low_latency"
         private const val K_UNLOCK_REFRESH = "unlock_refresh"
@@ -284,14 +257,6 @@ class LiveSettings {
             fun int(key: String, fallback: Int): Int = p.getProperty(key)?.trim()?.toIntOrNull() ?: fallback
             fun bool(key: String, fallback: Boolean): Boolean =
                 p.getProperty(key)?.trim()?.let { it == "true" } ?: fallback
-            s.mtlfxUpscaler = int(K_MTLFX_UPSCALER, MTLFX_OURS).let { if (it == MTLFX_SGSR2) it else MTLFX_OURS }
-            // Up to 0.1.235 the value was "true" / "false" (on = what is KEEP AWAKE now).
-            s.gpuTurbo = when (val v = p.getProperty(K_GPU_TURBO)?.trim()) {
-                null -> if (old.getBoolean(LogStorage.KEY_GPU_TURBO, false)) TURBO_KEEP_AWAKE else TURBO_OFF
-                "true" -> TURBO_KEEP_AWAKE
-                "false" -> TURBO_OFF
-                else -> v.toIntOrNull()?.takeIf { it in TURBO_OFF..TURBO_KEEP_AWAKE } ?: TURBO_OFF
-            }
             s.adpf = int(K_ADPF, ADPF_ON).coerceIn(ADPF_OFF, ADPF_EFFICIENT)
             s.lowLatency = bool(K_LOW_LATENCY, false)
             s.unlockRefresh = bool(K_UNLOCK_REFRESH, false)

@@ -145,8 +145,11 @@ uint32_t AirLowering::sg_ballot_word(uint32_t pred) {
     const uint32_t t_v4u = spv.type_vector(t_u32, 4);
     uint32_t bal = spv.alloc_id();
     spv.emit_op(339 /* OpGroupNonUniformBallot */, {t_v4u, bal, spv.const_u32(3 /* Subgroup */), pred});
-    uint32_t wx = spv.alloc_id(), wy = spv.alloc_id();
+    uint32_t wx = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, wx, bal, 0});
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) return wx;
+    uint32_t wy = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, wy, bal, 1});
     uint32_t lo = spv.alloc_id();
     spv.emit_op(176 /* OpULessThan */, {t_bool, lo, sg_wave_lane(), spv.const_u32(32)});
@@ -160,6 +163,8 @@ uint32_t AirLowering::sg_first_lane() {
     uint32_t w = sg_ballot_word(spv.const_bool(true));
     uint32_t lsb = spv.alloc_id();
     spv.emit_op(12 /* OpExtInst */, {t_u32, lsb, glsl_ext, 73 /* FindILsb */, w});
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) return lsb;
     uint32_t r = spv.alloc_id();
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, r, sg_and(sg_wave_lane(), ~31u), lsb});
     return r;
@@ -231,6 +236,10 @@ uint32_t AirLowering::sg_ballot_vec(uint32_t pred) {
 // (waterfall loops over its light lists) 31-40 ms per frame in 0.1.76 instead of ~3 ms. Two broadcasts with
 // uniform ids and a select stay loop-free.
 uint32_t AirLowering::sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t c0, uint32_t c1) {
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) {
+        return sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(c0, sg_w - 1u));
+    }
     uint32_t id1 = spv.alloc_id();
     spv.emit_op(197 /* OpBitwiseOr */, {t_u32, id1, sg_and(c1, 31u), spv.const_u32(32)});
     const uint32_t v0 = sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, sg_and(c0, 31u));
@@ -244,6 +253,18 @@ uint32_t AirLowering::sg_cluster_read(uint32_t val, uint32_t rt, uint32_t air_t,
 
 // Value of `val` in the first lane of each cluster whose bit is set in the wave ballot `bal` (uvec4).
 uint32_t AirLowering::sg_read_first_of(uint32_t val, uint32_t rt, uint32_t air_t, uint32_t bal) {
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) {
+        const uint32_t sg_mask = sg_w - 1u;
+        uint32_t w0 = spv.alloc_id(), f0 = spv.alloc_id();
+        spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w0, bal, 0});
+        spv.emit_op(12 /* OpExtInst */, {t_u32, f0, glsl_ext, 73 /* FindILsb */, w0});
+        const uint32_t any_lane = sg_first_lane();
+        uint32_t e0 = spv.alloc_id(), id0 = spv.alloc_id();
+        spv.emit_op(170 /* OpIEqual */, {t_bool, e0, w0, spv.const_u32(0)});
+        spv.emit_op(169 /* OpSelect */, {t_u32, id0, e0, any_lane, sg_and(f0, sg_mask)});
+        return sg_xfer(337 /* OpGroupNonUniformBroadcast */, val, rt, air_t, id0);
+    }
     uint32_t w0 = spv.alloc_id(), w1 = spv.alloc_id(), f0 = spv.alloc_id(), f1 = spv.alloc_id();
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w0, bal, 0});
     spv.emit_op(81 /* OpCompositeExtract */, {t_u32, w1, bal, 1});
@@ -969,9 +990,11 @@ bool AirLowering::call_simd_broadcast_first(const AirInst& inst, const std::stri
     const bool is_f32 = et && et->kind == AirType::Float;
     uint32_t res = 0;
     if (fn.stage != ShaderStage::Vertex && var_sg_lane != 0 && (is_bool || is_int || is_ptr || is_half || is_f32)) {
-        // First active lane of this lane's 32-lane SIMD-group (see var_sg_lane), loop-free.
         (void)lanes;
-        if ((is_int || is_ptr) && waterfall_bf(inst)) {
+        const uint32_t sg_w = subgroup_native_size();
+        if (sg_w == 16u || sg_w == 32u) {
+            res = sg_xfer(338 /* OpGroupNonUniformBroadcastFirst */, val, rt, inst.explicit_type, 0);
+        } else if ((is_int || is_ptr) && waterfall_bf(inst)) {
             // Waterfall loop (see waterfall_bf): whole-wave first lane, wave-uniform result.
             res = sg_xfer(338 /* OpGroupNonUniformBroadcastFirst */, val, rt, inst.explicit_type, 0);
             CYP_LOGD("AIR2SPV", "%s: %s in a waterfall loop: wave-wide broadcast", fn.name.c_str(),
@@ -1146,7 +1169,11 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
             default: break;
         }
     }
-    if (subgroup_clustered_supported() || ident == 0) {
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) {
+        spv.add_capability(63 /* GroupNonUniformArithmetic */);
+        spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), 0 /* Reduce */, val});
+    } else if (subgroup_clustered_supported() || ident == 0) {
         // Reduction over the 32-lane SIMD-group (consecutive wave lanes), see var_sg_lane.
         spv.add_capability(67 /* GroupNonUniformClustered */);
         spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), 3 /* ClusteredReduce */, val,
@@ -1234,9 +1261,14 @@ bool AirLowering::call_simd_is_first(const AirInst& inst, const std::string& cna
         var_sg_lane != 0)) {
         return false;
     }
-    // Lowest active lane of the 32-lane SIMD-group.
     uint32_t res = spv.alloc_id();
-    spv.emit_op(170 /* OpIEqual */, {t_bool, res, sg_wave_lane(), sg_first_lane()});
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) {
+        spv.emit_op(333 /* OpGroupNonUniformElect */, {t_bool, res, spv.const_u32(3 /* Subgroup */)});
+    } else {
+        // Lowest active lane of the 32-lane SIMD-group.
+        spv.emit_op(170 /* OpIEqual */, {t_bool, res, sg_wave_lane(), sg_first_lane()});
+    }
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = t_bool;
     return true;
@@ -1297,17 +1329,24 @@ bool AirLowering::call_simd_any_all(const AirInst& inst, const std::string& cnam
         inst.val_idx != ~0u && fn.stage != ShaderStage::Vertex && var_sg_lane != 0)) {
         return false;
     }
-    // Over the 32-lane SIMD-group: any = some active lane set, all = no active lane clear.
     const bool any = cname == "air.simd_any";
-    uint32_t p = get_val(inst.args[0]);
-    if (!any) {
-        uint32_t np = spv.alloc_id();
-        spv.emit_op(168 /* OpLogicalNot */, {t_bool, np, p});
-        p = np;
-    }
-    uint32_t w = sg_ballot_word(p);
     uint32_t res = spv.alloc_id();
-    spv.emit_op(any ? 171 /* OpINotEqual */ : 170 /* OpIEqual */, {t_bool, res, w, spv.const_u32(0)});
+    const uint32_t sg_w = subgroup_native_size();
+    if (sg_w == 16u || sg_w == 32u) {
+        spv.add_capability(62 /* GroupNonUniformVote */);
+        spv.emit_op(any ? 335 /* OpGroupNonUniformAny */ : 334 /* OpGroupNonUniformAll */,
+                    {t_bool, res, spv.const_u32(3 /* Subgroup */), get_val(inst.args[0])});
+    } else {
+        // Over the 32-lane SIMD-group: any = some active lane set, all = no active lane clear.
+        uint32_t p = get_val(inst.args[0]);
+        if (!any) {
+            uint32_t np = spv.alloc_id();
+            spv.emit_op(168 /* OpLogicalNot */, {t_bool, np, p});
+            p = np;
+        }
+        uint32_t w = sg_ballot_word(p);
+        spv.emit_op(any ? 171 /* OpINotEqual */ : 170 /* OpIEqual */, {t_bool, res, w, spv.const_u32(0)});
+    }
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = t_bool;
     return true;
@@ -1431,22 +1470,28 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             if (callee(bi).rfind("air.simd_ballot.", 0) != 0 || bi->args.empty()) return 0;
             return get_val(bi->args[0]);
         };
+        const uint32_t sg_w = subgroup_native_size();
+        const bool single_cluster = (sg_w == 16u || sg_w == 32u);
+        const uint32_t sg_mask = single_cluster ? (sg_w - 1u) : 31u;
         const auto& lv = mod.values[inst.args[1]];
         uint32_t pred = 0;
         if (op == 345 && lv.kind == AirValue::Const) {
-            // Constant cluster lane: the same uniform lane in both clusters.
-            const uint32_t c = spv.const_u32(static_cast<uint32_t>(lv.u_val) & 31u);
-            res = sg_cluster_read(x, rt, inst.explicit_type, c, c);
+            const uint32_t c = spv.const_u32(static_cast<uint32_t>(lv.u_val) & sg_mask);
+            res = single_cluster ? sg_xfer(337 /* OpGroupNonUniformBroadcast */, x, rt, inst.explicit_type, c)
+                                 : sg_cluster_read(x, rt, inst.explicit_type, c, c);
         } else if (op == 345 && (pred = ballot_ctz_pred(inst.args[1])) != 0) {
             res = sg_read_first_of(x, rt, inst.explicit_type, sg_ballot_vec(pred));
         } else if (op == 345) {  // simd_shuffle(x, lane), lane divergent: absolute shuffle
-            uint32_t src = spv.alloc_id();
-            spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~31u), sg_and(lane, 31u)});
+            uint32_t src = sg_and(lane, sg_mask);
+            if (!single_cluster) {
+                src = spv.alloc_id();
+                spv.emit_op(197 /* OpBitwiseOr */, {t_u32, src, sg_and(wl, ~31u), sg_and(lane, 31u)});
+            }
             res = sg_shuffle(x, rt, inst.explicit_type, src);
         } else {
             // Relative shuffle by the (normally uniform) delta, then keep the own value where the
             // source lies outside this lane's cluster (Metal: undefined; up/down keep own value).
-            const uint32_t cl = sg_and(wl, 31u);
+            const uint32_t cl = single_cluster ? wl : sg_and(wl, 31u);
             const uint32_t moved = sg_xfer(op, x, rt, inst.explicit_type, lane);
             uint32_t inside = spv.alloc_id();
             if (op == 347) {  // up: lane - delta
@@ -1454,14 +1499,15 @@ bool AirLowering::call_simd_shuffle(const AirInst& inst, const std::string& cnam
             } else {  // down: lane + delta
                 uint32_t cd = spv.alloc_id();
                 spv.emit_op(128 /* OpIAdd */, {t_u32, cd, cl, lane});
-                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(32)});
+                spv.emit_op(176 /* OpULessThan */, {t_bool, inside, cd, spv.const_u32(single_cluster ? sg_w : 32u)});
             }
             res = spv.alloc_id();
             spv.emit_op(169 /* OpSelect */, {rt, res, inside, moved, x});
         }
     } else {
-        // xor with a mask < 32 stays inside the 32-lane cluster (quad masks are 1..3).
-        uint32_t m = (op == 346) ? sg_and(lane, 31u) : lane;
+        const uint32_t sg_w = subgroup_native_size();
+        const uint32_t sg_mask = (sg_w == 16u || sg_w == 32u) ? (sg_w - 1u) : 31u;
+        uint32_t m = (op == 346) ? sg_and(lane, sg_mask) : lane;
         res = spv.alloc_id();
         spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), get_val(inst.args[0]), m});
     }

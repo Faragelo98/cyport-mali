@@ -181,7 +181,7 @@ extern "C" int darwin_sysctlbyname(
     if (k == "machdep.cpu.brand_string") {
         // An Apple chip name the game knows, with the phone's own SoC after it (the launcher's name for it, else ro.soc.*;
         // device_info.cpp). The launcher passes the name before the game starts.
-        static const std::string s_brand = "Apple M2 (CyPort-Android " + device::soc_brand() + ")";
+        static const std::string s_brand = "Apple M2 (cyport-mali " + device::soc_brand() + ")";
         return write_sysctl_str(oldp, oldlenp, s_brand.c_str());
     }
     if (k == "kern.ostype") {
@@ -323,12 +323,15 @@ bool is_gog_dlc_installed(const char* id, std::string* out_matched) {
             return true;
         }
     }
-    // Fallback for Phantom Liberty (GOG productId 1256837418) when archives were deployed without Contents/Resources.
-    if (std::strcmp(id, "1256837418") == 0) {
+    // Fallback for Phantom Liberty (GOG productId 1256837418 or AppStore id)
+    if (std::strcmp(id, "1256837418") == 0 ||
+        std::strcmp(id, "5711725058547C5D07317E7D5C42300454070A5E45336257314C132430616C5C") == 0) {
         const std::string ep1_candidates[] = {
             root + "/archive/mac/ep1/ep1.addcont_keystone",
+            root + "/Cyberpunk2077.app/Contents/Data/archive/mac/ep1/ep1.addcont_keystone",
             root + "/archive/pc/ep1/ep1.addcont_keystone",
             root + "/archive/mac/ep1/ep1_2_gamedata.archive",
+            root + "/Cyberpunk2077.app/Contents/Data/archive/mac/ep1/ep1_2_gamedata.archive",
             root + "/archive/pc/ep1/ep1_2_gamedata.archive",
         };
         for (const auto& c : ep1_candidates) {
@@ -438,6 +441,19 @@ void gog_SaveDataToCloud(void*, void*, void*, void*, uint32_t, void*, void*) {}
 bool gog_FetchCloudSavedGameData(void*, void*, void*, void*) { return false; }
 bool gog_DeleteCloudSavedGameData(void*, void*, void*, void*) { return false; }
 
+int g_offline_appstore_sentinel = 0;
+void* const kOfflineAppStoreHandle = &g_offline_appstore_sentinel;
+
+bool is_appstore_services_path(const char* path) {
+    if (!path) return false;
+    const std::string p(path);
+    const char* suffix = "libGameServicesAppStore.dylib";
+    const size_t slen = std::strlen(suffix);
+    return p.size() >= slen && p.compare(p.size() - slen, slen, suffix) == 0;
+}
+
+const char* appstore_GetPlatformName() { return "AppStore"; }
+
 bool is_gog_services_image(const loader::LoadedImage* img) {
     if (!img) return false;
     const std::string& p = img->parsed.path;
@@ -498,6 +514,10 @@ extern "C" void* darwin_dlopen(const char* path, int /*mode*/) {
         return nullptr;
     }
     if (!path) return g_dyld->image_count() > 0 ? reinterpret_cast<void*>(1) : nullptr;
+    if (!g_raw_galaxy_enabled && is_appstore_services_path(path)) {
+        CYP_LOGI(kGogTag, "dlopen(%s) -> %p (offline AppStore shim)", path, kOfflineAppStoreHandle);
+        return kOfflineAppStoreHandle;
+    }
     if (auto* existing = g_dyld->find_loaded(path)) {
         return existing;
     }
@@ -530,6 +550,20 @@ extern "C" void* darwin_dlsym(void* handle, const char* symbol) {
                 res = g_dyld->resolver().resolve("", std::string("_") + symbol, true);
             }
         }
+    } else if (handle == kOfflineAppStoreHandle) {
+        const char* clean = (symbol[0] == '_') ? (symbol + 1) : symbol;
+        if (std::strcmp(clean, "GetPlatformName") == 0) {
+            res = reinterpret_cast<void*>(&appstore_GetPlatformName);
+        } else {
+            res = lookup_offline_gog_symbol(symbol);
+        }
+        if (!res) {
+            CYP_LOGW(kGogTag, "Offline GameServicesAppStore shim: unimplemented dlsym('%s')", symbol);
+            t_dl_error = std::string("dlsym(") + symbol + "): not in offline GameServicesAppStore shim";
+            return nullptr;
+        }
+        CYP_LOGI(kTag, "dlsym(handle=%p, '%s') -> %p (offline AppStore shim)", handle, symbol, res);
+        return res;
     } else {
         auto* img = static_cast<loader::LoadedImage*>(handle);
         if (!g_raw_galaxy_enabled && is_gog_services_image(img)) {

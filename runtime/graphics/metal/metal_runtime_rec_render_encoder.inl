@@ -326,11 +326,15 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         ad.format = sig.ds;
         ad.samples = VK_SAMPLE_COUNT_1_BIT;
         // An aspect the pass does not name (stencil of a D32S8 texture bound only as depth, or the reverse) is
-        // preserved; aspects the format lacks are don't-care.
-        ad.loadOp = !has_d ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (da ? ds_load_op(da->load_action) : VK_ATTACHMENT_LOAD_OP_LOAD);
-        ad.storeOp = !has_d ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (da ? ds_store_op(da->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
-        ad.stencilLoadOp = !has_s ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (sa ? ds_load_op(sa->load_action) : VK_ATTACHMENT_LOAD_OP_LOAD);
-        ad.stencilStoreOp = !has_s ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (sa ? ds_store_op(sa->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
+        // preserved without DRAM tile load/writeback on Mali TBDR via VK_EXT_load_store_op_none when supported;
+        // aspects the format lacks are don't-care.
+        const bool op_none = g_vk->has_load_store_op_none();
+        const VkAttachmentLoadOp unattached_load = op_none ? VK_ATTACHMENT_LOAD_OP_NONE_EXT : VK_ATTACHMENT_LOAD_OP_LOAD;
+        const VkAttachmentStoreOp unattached_store = op_none ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+        ad.loadOp = !has_d ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (da ? ds_load_op(da->load_action) : unattached_load);
+        ad.storeOp = !has_d ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (da ? ds_store_op(da->store_action) : unattached_store);
+        ad.stencilLoadOp = !has_s ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (sa ? ds_load_op(sa->load_action) : unattached_load);
+        ad.stencilStoreOp = !has_s ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (sa ? ds_store_op(sa->store_action) : unattached_store);
         const bool loads = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
         const VkImageLayout cur = layout_now(ds_tex->vk_img);
         ad.initialLayout = (loads && cur != VK_IMAGE_LAYOUT_UNDEFINED) ? cur : VK_IMAGE_LAYOUT_UNDEFINED;

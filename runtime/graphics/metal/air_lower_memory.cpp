@@ -44,13 +44,9 @@ uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
     };
     uint32_t lo = 0, hi = 0;
     split_u64(addr_u64, lo, hi);
-    const uint32_t below_limit = op(176 /* OpULessThan */, t_bool,
-                                    {hi, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32))});
-    const uint32_t hi_nz = op(171 /* OpINotEqual */, t_bool, {hi, spv.const_u32(0)});
-    const uint32_t lo_ok = op(174 /* OpUGreaterThanEqual */, t_bool,
-                              {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit))});
-    const uint32_t above_null = op(166 /* OpLogicalOr */, t_bool, {hi_nz, lo_ok});
-    const uint32_t valid = op(167 /* OpLogicalAnd */, t_bool, {below_limit, above_null});
+    const uint32_t hi_rel = op(130 /* OpISub */, t_u32, {hi, spv.const_u32(kMinValidAddrHi)});
+    const uint32_t valid = op(176 /* OpULessThan */, t_bool,
+                              {hi_rel, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32) - kMinValidAddrHi)});
     const uint32_t low = op(199 /* OpBitwiseAnd */, t_u32, {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit - 1))});
     const uint32_t red_lo = op(128 /* OpIAdd */, t_u32, {null_lo, low});
     const uint32_t g_lo = op(169 /* OpSelect */, t_u32, {valid, lo, red_lo});
@@ -77,13 +73,9 @@ uint32_t AirLowering::store_addr(uint32_t addr_u64) {
     };
     uint32_t lo = 0, hi = 0;
     split_u64(addr_u64, lo, hi);
-    const uint32_t below_limit = op(176 /* OpULessThan */, t_bool,
-                                    {hi, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32))});
-    const uint32_t hi_nz = op(171 /* OpINotEqual */, t_bool, {hi, spv.const_u32(0)});
-    const uint32_t lo_ok = op(174 /* OpUGreaterThanEqual */, t_bool,
-                              {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit))});
-    const uint32_t above_null = op(166 /* OpLogicalOr */, t_bool, {hi_nz, lo_ok});
-    const uint32_t valid = op(167 /* OpLogicalAnd */, t_bool, {below_limit, above_null});
+    const uint32_t hi_rel = op(130 /* OpISub */, t_u32, {hi, spv.const_u32(kMinValidAddrHi)});
+    const uint32_t valid = op(176 /* OpULessThan */, t_bool,
+                              {hi_rel, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32) - kMinValidAddrHi)});
     // null_bda is 1 MiB-aligned: addr in [null_bda, null_bda + kWriteSinkOffset) <=> same high word and
     // lo - null_lo < kWriteSinkOffset (unsigned).
     const uint32_t same_hi = op(170 /* OpIEqual */, t_bool, {hi, null_hi});
@@ -467,14 +459,14 @@ bool AirLowering::is_nonneg(uint32_t vid) {
                 bool ok = false;
                 switch (in.rec_code) {
                     case 3: /* CAST */
-                        // 0 trunc, 1 zext, 2 sext, 3 fptoui
+                        // 1 zext, 2 sext, 3 fptoui (trunc is excluded: trunc(zext(i32 -1)) is -1)
                         ok = in.op_kind == 1 || in.op_kind == 3 ||
-                             ((in.op_kind == 0 || in.op_kind == 2) && !a.empty() && nn(a[0]));
+                             (in.op_kind == 2 && !a.empty() && nn(a[0]));
                         break;
                     case 2: /* BINOP */
                         if (a.size() < 2) break;
                         switch (in.op_kind) {
-                            case 0: case 2: case 4: case 7: case 11: case 12:  // add mul sdiv shl or xor
+                            case 4: case 11: case 12:  // sdiv or xor (add/mul/shl excluded: 32-bit wrap can set bit 31)
                                 ok = nn(a[0]) && nn(a[1]);
                                 break;
                             case 10: ok = nn(a[0]) || nn(a[1]); break;                    // and
@@ -746,6 +738,15 @@ uint32_t AirLowering::ensure_u64(uint32_t spv_id, uint32_t air_tid) {
     if (air_tid < mod.types.size() && mod.types[air_tid].kind == AirType::Int && mod.types[air_tid].bits < 64) {
         uint32_t r = spv.alloc_id();
         spv.emit_op(113 /* OpUConvert */, {t_u64, r, spv_id});
+        return r;
+    }
+    return spv_id;
+}
+
+uint32_t AirLowering::sext_i64(uint32_t spv_id, uint32_t air_tid) {
+    if (air_tid < mod.types.size() && mod.types[air_tid].kind == AirType::Int && mod.types[air_tid].bits < 64) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(114 /* OpSConvert */, {t_u64, r, spv_id});
         return r;
     }
     return spv_id;
@@ -1054,8 +1055,24 @@ void AirLowering::lower_gep(const AirInst& inst) {
                 }
             }
             // Redirected root (mask kDynNullWordMask): masked is a small non-negative index either way.
+            // Valid root: reject sentinel (~0u) or corrupt (> 256 MiB) word offsets so root + 4*words cannot
+            // jump +4 GiB into unmapped VA space (e.g. 0x5f497c6904 -> 0x60497c6900); out-of-range reads fold to
+            // offset 0 on the mapped root and out-of-range writes zero guard_mask so store_addr_of sinks them.
+            const uint32_t raw_masked = spv.alloc_id();
+            spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, raw_masked, words, bv.guard_mask});
+            uint32_t range_chk = raw_masked;
+            uint32_t range_lim = spv.const_u32(kMaxValidBufWords);
+            if (dyn_signed) {
+                range_chk = spv.alloc_id();
+                spv.emit_op(128 /* OpIAdd */, {t_u32, range_chk, raw_masked, spv.const_u32(kMaxValidBufWords)});
+                range_lim = spv.const_u32(2u * kMaxValidBufWords);
+            }
+            const uint32_t in_range = spv.alloc_id();
+            spv.emit_op(176 /* OpULessThan */, {t_bool, in_range, range_chk, range_lim});
             const uint32_t masked = spv.alloc_id();
-            spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, masked, words, bv.guard_mask});
+            spv.emit_op(169 /* OpSelect */, {t_u32, masked, in_range, raw_masked, spv.const_u32(0)});
+            const uint32_t eff_mask = spv.alloc_id();
+            spv.emit_op(169 /* OpSelect */, {t_u32, eff_mask, in_range, bv.guard_mask, spv.const_u32(0)});
             // Generic consumers (stores, atomics, pointer casts) get root + 4 * masked + const as a u64.
             const uint32_t sh = spv.alloc_id();
             spv.emit_op(196 /* OpShiftLeftLogical */, {t_u32, sh, masked, spv.const_u32(2)});
@@ -1086,7 +1103,7 @@ void AirLowering::lower_gep(const AirInst& inst) {
                 }
             }
             const uint32_t root = bv.guarded_root;
-            const uint32_t mask = bv.guard_mask;
+            const uint32_t mask = eff_mask;
             auto& dst_v = mod.values[inst.val_idx];
             dst_v.spv_id = a64;
             dst_v.guarded_spv_id = a64;
@@ -1101,8 +1118,9 @@ void AirLowering::lower_gep(const AirInst& inst) {
             return;
         }
         // Generic path: the index values as written (peeled constant addends are not used here).
+        // LLVM/AIR GEP indices narrower than 64 bits are signed (sign-extended to pointer width).
         for (const auto& [idx_vid, stride] : dyn_terms) {
-            uint32_t iv64 = ensure_u64(get_val(idx_vid), mod.values[idx_vid].type_id);
+            uint32_t iv64 = sext_i64(get_val(idx_vid), mod.values[idx_vid].type_id);
             uint32_t mul_id = spv.alloc_id();
             spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, iv64, spv.const_u64(stride)});
             uint32_t nxt = spv.alloc_id();
@@ -1445,7 +1463,9 @@ void AirLowering::setup_memory_guard() {
     //   redirected = {null_lo + (lo & (kNullGuardLimit - 1)), null_hi}
     // The runtime aligns null_bda to 1 MiB (metal_runtime kNullBufAlign), so the low-word add never carries and
     // the redirected address equals null_bda + (addr & (kNullGuardLimit - 1)) exactly.
-    static_assert(kWildAddrLimit == (1ULL << 40) && kNullGuardLimit <= (1u << 20), "32-bit guard form assumptions");
+    static_assert((kWildAddrLimit & 0xFFFFFFFFULL) == 0 && (kWildAddrLimit >> 32) > kMinValidAddrHi &&
+                      kNullGuardLimit <= (1u << 20),
+                  "32-bit guard form assumptions");
     t_v2u32 = spv.type_vector(t_u32, 2);
     // The two 32-bit words of a u64. One OpBitcast to uvec2 where the driver gets that right; Qualcomm's compiler
     // returns only 16 bits of the low word for a value loaded from a push constant or from memory (metal_runtime's

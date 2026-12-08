@@ -79,8 +79,16 @@ object GameFiles {
         val list = try { load(ctx) } catch (_: Exception) {
             return Result(root.absolutePath, emptyList(), emptyList(), false, 0, 0, noList = true)
         }
-        val resolver = CaseResolver(root)
-        val ep1 = resolver.resolve("archive/mac/ep1").isDirectory
+        val rootResolver = CaseResolver(root)
+        val appDataDir = File(root, "Cyberpunk2077.app/Contents/Data")
+        val isAppStoreBundle = File(root, "Cyberpunk2077.app/Contents/Frameworks/libGameServicesAppStore.dylib").isFile
+        val dataRoot = if (!rootResolver.resolve("archive").isDirectory && File(appDataDir, "archive").isDirectory) {
+            appDataDir
+        } else {
+            root
+        }
+        val dataResolver = if (dataRoot == root) rootResolver else CaseResolver(dataRoot)
+        val ep1 = dataResolver.resolve("archive/mac/ep1").isDirectory
         val problems = ArrayList<Problem>()
         val voicesAbsent = ArrayList<String>()
         // Voice packs per archive folder: listed, present.
@@ -88,11 +96,22 @@ object GameFiles {
         val voicePresent = HashMap<String, Int>()
         var files = 0
         var bytes = 0L
+        val appStoreSkipped = setOf(
+            "Cyberpunk2077.app/Contents/Frameworks/libGalaxy.dylib",
+            "Cyberpunk2077.app/Contents/Frameworks/libGameServicesGOG.dylib",
+            "r6/publishing/mac/gog/additional-content/addonDescriptions.xml",
+        )
+        val appStoreAltSizes = mapOf(
+            EXE to 164422352L,
+            "Cyberpunk2077.app/Contents/Frameworks/libBink2MacArm64.dylib" to 269632L,
+            "Cyberpunk2077.app/Contents/Frameworks/libREDGalaxy64.dylib" to 5795936L,
+        )
         for (e in list) {
+            if (isAppStoreBundle && e.path in appStoreSkipped) continue
             if (e.group == "ep1" && !ep1) continue
             val folder = e.path.substringBeforeLast('/')
             if (e.group == "voice" && folder.endsWith("/ep1") && !ep1) continue
-            val f = resolver.resolve(e.path)
+            val f = if (e.path.startsWith("Cyberpunk2077.app/")) File(root, e.path) else dataResolver.resolve(e.path)
             val actual = if (f.isFile) f.length() else -1L
             files++
             bytes += if (e.size > 0) e.size else 0
@@ -104,7 +123,21 @@ object GameFiles {
                 }
                 voicePresent[folder] = (voicePresent[folder] ?: 0) + 1
             }
-            if (actual < 0 || (e.sizeCheck && actual != e.size)) problems.add(Problem(e.path, e.size, actual))
+            val expectedSize = if (isAppStoreBundle) (appStoreAltSizes[e.path] ?: e.size) else e.size
+            if (actual < 0 || (e.sizeCheck && actual != expectedSize)) problems.add(Problem(e.path, expectedSize, actual))
+        }
+        if (isAppStoreBundle) {
+            val extra = listOf(
+                Entry("base", true, 124016L, "Cyberpunk2077.app/Contents/Frameworks/libGameServicesAppStore.dylib"),
+                Entry("base", false, 0L, "r6/publishing/mac/appstore/additional-content/addonDescriptions.xml"),
+            )
+            for (e in extra) {
+                val f = if (e.path.startsWith("Cyberpunk2077.app/")) File(root, e.path) else dataResolver.resolve(e.path)
+                val actual = if (f.isFile) f.length() else -1L
+                files++
+                bytes += if (e.size > 0) e.size else 0
+                if (actual < 0 || (e.sizeCheck && actual != e.size)) problems.add(Problem(e.path, e.size, actual))
+            }
         }
         // No voice-over at all in a folder: the game has no speech for it; that blocks like a missing archive.
         for ((folder, n) in voiceListed) {

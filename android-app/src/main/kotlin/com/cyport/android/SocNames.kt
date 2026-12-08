@@ -10,41 +10,27 @@ import android.os.Build
  */
 object SocNames {
     private val NAMES = listOf(
-        "SM8850" to "Snapdragon 8 Elite Gen 5",
-        "SM8750" to "Snapdragon 8 Elite",
-        "SM8735" to "Snapdragon 8s Gen 4",
-        "SM8650" to "Snapdragon 8 Gen 3",
-        "SM8635" to "Snapdragon 8s Gen 3",
-        "SM8550" to "Snapdragon 8 Gen 2",
-        "SM8475" to "Snapdragon 8+ Gen 1",
-        "SM8450" to "Snapdragon 8 Gen 1",
-        "SM8350" to "Snapdragon 888",
-        "SM8250" to "Snapdragon 865 / 870",
-        "SM7675" to "Snapdragon 7+ Gen 3",
-        "SM7635" to "Snapdragon 7s Gen 3",
-        "SM7550" to "Snapdragon 7 Gen 3",
-        "SM7475" to "Snapdragon 7+ Gen 2",
-        "SM7450" to "Snapdragon 7 Gen 1",
-        "MT6991" to "Dimensity 9400",
+        "MT6991" to "Dimensity 9400+",
         "MT6989" to "Dimensity 9300",
         "MT6985" to "Dimensity 9200",
         "MT6983" to "Dimensity 9000",
+        "MT6897" to "Dimensity 8300",
+        "MT6895" to "Dimensity 8100",
     )
 
     private fun prop(v: String?): String = v?.trim()?.takeUnless { it.isEmpty() || it == Build.UNKNOWN } ?: ""
 
-    /** ro.soc.model ("SM8735"), "" when the phone does not set it. */
+    /** ro.soc.model ("MT6991"), "" when the phone does not set it. */
     val model: String get() = prop(Build.SOC_MODEL)
 
-    /** ro.soc.manufacturer in plain words ("QTI" -> "Qualcomm"). */
+    /** ro.soc.manufacturer in plain words. */
     val vendor: String
         get() = when (val v = prop(Build.SOC_MANUFACTURER)) {
-            "QTI", "QCOM" -> "Qualcomm"
             "Mediatek", "MTK" -> "MediaTek"
             else -> v
         }
 
-    /** "Snapdragon 8s Gen 4"; vendor + model when the table does not know the chip; the board name as a last resort. */
+    /** "Dimensity 9400+"; vendor + model when the table does not know the chip; the board name as a last resort. */
     fun brand(): String {
         val m = model
         NAMES.firstOrNull { m.startsWith(it.first) }?.let { return it.second }

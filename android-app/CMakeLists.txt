@@ -9,7 +9,7 @@ set(RUNTIME_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../runtime")
 # CPU baseline of every library below, the same as ARCH_FLAGS in tools/build_apk.py (docs/runtime-audit.md, 3.8): LSE
 # atomics (ldadd / cas / swp) and LDAPR inline instead of the NDK's ARMv8.0 outline helpers (__aarch64_ldadd8_acq_rel
 # ...). The game binary itself needs ARMv8.5. add_compile_options reaches C, C++ and asm of the targets declared after it.
-add_compile_options(-march=armv8.2-a+lse+rcpc)
+add_compile_options(-march=armv8.5-a+fp16+dotprod)
 
 # The source lists of the two add_library() calls below are the single description of what goes into the native
 # libraries: tools/build_apk.py (the build that produces every APK) reads them from this file. Keep one source per
@@ -41,8 +41,6 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"
-    "${RUNTIME_DIR}/graphics/vulkan/vk_driver_loader.cpp"
-    "${RUNTIME_DIR}/graphics/vulkan/gpu_turbo.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
@@ -76,13 +74,6 @@ target_compile_options(cyport PRIVATE -fno-semantic-interposition)
 target_compile_options(cyport PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
 target_link_libraries(cyport PRIVATE android dl aaudio log)
-
-# Custom Vulkan driver hook (see docs/custom_drivers.md): -z global, no libc++.
-add_library(cyp_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")
-target_include_directories(cyp_vkhook PRIVATE "${RUNTIME_DIR}")
-target_compile_options(cyp_vkhook PRIVATE -fno-exceptions -fno-rtti -fvisibility=hidden -fvisibility-inlines-hidden)
-target_link_options(cyp_vkhook PRIVATE -nostdlib++ -Wl,-z,global)
-target_link_libraries(cyp_vkhook PRIVATE dl log)
 
 # LSFG frame generation, a library of its own (runtime/third_party/README.md): Bannerlator's port of the Lossless
 # Scaling 3.1 shader chain (GPL-3.0) and DXVK's DXBC -> SPIR-V translator (zlib) that turns the shaders of the player's

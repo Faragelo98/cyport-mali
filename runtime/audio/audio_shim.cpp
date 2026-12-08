@@ -1478,17 +1478,38 @@ void apply_output_mode(const loader::LoadedImage& main_img) {
     //   mov w9,#0 ; ...         <- spatial = 0: clears flag bits 1|2 at sink+0x93, then the non-spatial setup
     // The b.ne becomes a nop, so the sink always takes the non-spatial path. The words around it, the panning-rule
     // call included, are compared first; another build of the game is left as it is.
-    constexpr uint64_t kWindowVm = 0x100498ff4ULL;
-    constexpr uint64_t kBranchVm = 0x100499010ULL;
+    constexpr uint64_t kWindowVmGog = 0x100498ff4ULL;
+    constexpr uint64_t kWindowVmAppStore = 0x1006d3cb8ULL;
     constexpr uint32_t kNop = 0xd503201fu;
     static constexpr std::array<uint32_t, 20> kExpected = {
         0xb9400689u, 0xf9400a68u, 0x3940210au, 0x7100055fu, 0x7a420ae0u, 0x5288202au, 0x7a4a0124u,
-        0x54000121u,  // vm 0x100499010: b.ne 0x100499034
+        0x54000121u,  // +0x1c: b.ne
         0x52800009u, 0x39424e6au, 0x121d754au, 0x2a09054au, 0x2a09014au, 0x39024e6au, 0x35000209u, 0x1400001cu,
         0xf9400660u, 0xf9400008u, 0xf9404d08u, 0xd63f0100u,
     };
-    constexpr size_t kBranchIdx = (kBranchVm - kWindowVm) / 4;
-    static_assert(kBranchIdx < kExpected.size());
+    constexpr size_t kBranchIdx = 7;  // +0x1c
+    uint64_t matched_vm = 0;
+    for (uint64_t cand : {kWindowVmGog, kWindowVmAppStore}) {
+        const uint64_t off = cand - 0x100000000ULL;
+        if (off + kExpected.size() * 4 > main_img.span_size) continue;
+        const auto* words = reinterpret_cast<const uint32_t*>(main_img.base + off);
+        bool ok = true;
+        for (size_t i = 0; i < kExpected.size(); ++i) {
+            if (i == kBranchIdx) continue;
+            if (words[i] != kExpected[i]) { ok = false; break; }
+        }
+        if (ok) {
+            matched_vm = cand;
+            break;
+        }
+    }
+    if (matched_vm == 0) {
+        g_gate_state.store(kGateRefused, std::memory_order_relaxed);
+        CYP_LOGW(kTag, "Audio output mode: Wwise spatial gate did not match GOG or AppStore; left as spatial");
+        return;
+    }
+    const uint64_t kWindowVm = matched_vm;
+    const uint64_t kBranchVm = matched_vm + kBranchIdx * 4;
 
     if (g_legacy_spatial.load(std::memory_order_relaxed)) {
         g_gate_state.store(kGateLegacy, std::memory_order_relaxed);

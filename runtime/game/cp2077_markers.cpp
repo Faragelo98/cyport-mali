@@ -197,9 +197,6 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.raw_galaxy = true;
         CYP_LOGW(kTag, "%s exists: bypassing offline GOG DLC shim and starting guest libGalaxy.dylib", p.c_str());
     }
-    // Logged by the runner, and only on Turnip (it is about TU_DEBUG).
-    m.turnip_gmem = file_exists(marker("cyport_turnip_gmem"));
-    // Adreno 830 DEVICE_LOST hunt (2026-12-05): args ring chunks stay out of use N more presents (default 16).
     if (const std::string p = marker("cyport_args_ring_delay"); file_exists(p)) {
         const std::string words = read_words(p, 64);
         const unsigned long n = std::strtoul(words.c_str(), nullptr, 10);

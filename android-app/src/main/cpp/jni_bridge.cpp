@@ -15,7 +15,6 @@
 #include "game/cp2077_runner.hpp"
 #include "graphics/framegen/lsfg_host.hpp"
 #include "graphics/metal/metal_api.hpp"
-#include "graphics/vulkan/gpu_turbo.hpp"
 #include "graphics/vulkan/perf_hint.hpp"
 #include "graphics/vulkan/vk_context.hpp"
 
@@ -46,14 +45,8 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     jboolean debug_log,
     jboolean shader_debug,
     jboolean pso_warmup_only,
-    jstring vk_driver_dir,
-    jstring vk_driver_lib,
-    jstring tu_debug,
-    jint gpu_turbo,
     jboolean pso_warmup,
     jboolean perf_diagnostics,
-    jstring tu_autotune_algo,
-    jstring ir3_shader_debug,
     jstring lsfg_dll,
     jint frame_gen,
     jint fg_flow_percent,
@@ -76,14 +69,6 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     cfg.min_log_level = (debug_log == JNI_TRUE) ? cyport::LogLevel::Debug : cyport::LogLevel::Info;
     cfg.shader_debug = (shader_debug == JNI_TRUE);
     cfg.pso_warmup_only = (pso_warmup_only == JNI_TRUE);
-    cfg.vk_driver_dir = jstring_to_std(env, vk_driver_dir);
-    cfg.vk_driver_lib = jstring_to_std(env, vk_driver_lib);
-    cfg.tu_debug = jstring_to_std(env, tu_debug);
-    cfg.tu_autotune_algo = jstring_to_std(env, tu_autotune_algo);
-    cfg.ir3_shader_debug = jstring_to_std(env, ir3_shader_debug);
-    cfg.gpu_turbo = (gpu_turbo >= cyport::gfx::vk::kGpuTurboOff && gpu_turbo <= cyport::gfx::vk::kGpuTurboKeepAwake)
-                        ? static_cast<int>(gpu_turbo)
-                        : cyport::gfx::vk::kGpuTurboOff;
     cfg.pso_warmup = (pso_warmup == JNI_TRUE);
     cfg.perf_diagnostics = (perf_diagnostics == JNI_TRUE);
     cfg.gpu_breadcrumbs = (gpu_breadcrumbs == JNI_TRUE);
@@ -200,14 +185,8 @@ Java_com_cyport_android_CyPortJni_nativeShutdown(JNIEnv* /*env*/, jclass /*clazz
 // --- In-game settings panel: values changed while the game runs ---------------------------------------------------
 
 
-// Implementation of the game's MetalFX temporal upscaler: 0 = ours, 1 = SGSR 2. Before or while the game runs.
-extern "C" JNIEXPORT void JNICALL
-Java_com_cyport_android_CyPortJni_nativeSetMtlfxUpscaler(JNIEnv* /*env*/, jclass /*clazz*/, jint impl) {
-    cyport::gfx::metal::set_mtlfx_upscaler(impl == 1 ? 1u : 0u);
-}
-
-// out[0] = 1 when the game used the MetalFX temporal upscaler within the last 2 s, out[1] = implementation that ran
-// (0 ours, 1 SGSR 2), out[2..5] = its frame width, height -> output width, height.
+// out[0] = 1 when the game used the MetalFX temporal upscaler within the last 2 s, out[1] = 0 (TAAU+RCAS),
+// out[2..5] = its frame width, height -> output width, height.
 extern "C" JNIEXPORT void JNICALL
 Java_com_cyport_android_CyPortJni_nativeGetMtlfxState(JNIEnv* env, jclass /*clazz*/, jintArray out) {
     if (!out || env->GetArrayLength(out) < 6) return;
@@ -218,11 +197,6 @@ Java_com_cyport_android_CyPortJni_nativeGetMtlfxState(JNIEnv* env, jclass /*claz
         static_cast<jint>(st.in_h), static_cast<jint>(st.out_w), static_cast<jint>(st.out_h),
     };
     env->SetIntArrayRegion(out, 0, 6, vals);
-}
-
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_cyport_android_CyPortJni_nativeSetGpuTurbo(JNIEnv* /*env*/, jclass /*clazz*/, jint mode) {
-    return cyport::gfx::vk::set_gpu_turbo(static_cast<int>(mode)) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" void darwin_set_reported_memory(uint64_t bytes);  // runtime/darwin/darwin_sysctl_env.cpp

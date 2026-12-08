@@ -39,7 +39,7 @@ class ControlLayout private constructor(private val entries: HashMap<String, Pla
         val target = file(ctx)
         val tmp = File(target.parentFile, target.name + ".tmp")
         try {
-            tmp.outputStream().use { p.store(it, "CyPort-Android on-screen control layout") }
+            tmp.outputStream().use { p.store(it, "cyport-mali on-screen control layout") }
             if (!tmp.renameTo(target)) {
                 target.delete()
                 tmp.renameTo(target)

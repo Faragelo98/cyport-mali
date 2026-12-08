@@ -10,7 +10,7 @@ struct ANativeWindow;
 namespace cyport::game {
 
 struct RunnerConfig {
-    std::string game_root = "/sdcard/cyport-android/game";
+    std::string game_root = "/sdcard/cyport-mali/game";
     std::string app_bundle_dir;
     std::string exe_path;
     std::string data_dir = "/data/local/tmp/cyp_cp2077_data";
@@ -37,21 +37,6 @@ struct RunnerConfig {
     // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on
     // (MetalDebugOptions::gpu_breadcrumbs). It replaced the marker file cyport_gpu_breadcrumbs.
     bool gpu_breadcrumbs = false;
-
-    // Custom Vulkan driver (launcher "Drivers" section). Empty driver_lib = system driver.
-    std::string vk_driver_dir;
-    std::string vk_driver_lib;
-    // Mesa Turnip TU_DEBUG flags (comma separated), exported before the driver loads. Ignored by
-    // non-Mesa drivers.
-    std::string tu_debug;
-    // Turnip TU_AUTOTUNE_ALGO (sysmem vs GMEM choice per render pass): bandwidth | profiled | profiled_imm |
-    // prefer_sysmem | prefer_gmem; empty = driver default (bandwidth). Ignored by non-Mesa drivers.
-    std::string tu_autotune_algo;
-    // Mesa ir3 compiler IR3_SHADER_DEBUG flags (e.g. "nopreamble"); empty = unset. Turnip only. A non-empty value
-    // also selects its own VkPipelineCache file, so binaries compiled without the flag are not reused.
-    std::string ir3_shader_debug;
-    // Adreno GPU Turbo (KGSL): gfx::vk::kGpuTurboOff / kGpuTurboMaxClock / kGpuTurboKeepAwake (gpu_turbo.hpp).
-    int gpu_turbo = 0;
     // Frame generation (graphics/framegen): the player's own Lossless.dll for LSFG (empty = frame generation is
     // unavailable in this run), the launcher's values (the in-game panel changes them later) and the display's refresh
     // rate.
@@ -79,13 +64,9 @@ struct RunnerConfig {
     // kExp*: experiments of the thread policy matrix (D4b, D2, D4c), off by default; a set bit turns one on.
     static constexpr uint32_t kExpBigCoreAffinity = 0x1000u;   // darwin::set_big_core_affinity
     static constexpr uint32_t kExpStagedYield = 0x2000u;       // darwin::set_staged_yield
-    // 0.1.272: [[buffer(0..7)]] constant buffers read as push-descriptor UBOs, Qualcomm proprietary driver only.
-    static constexpr uint32_t kExpQcomUboCbuffers = 0x4000u;   // retired in 0.1.279 (UBOs are the default): ignored
-    static constexpr uint32_t kExpBcDecode = 0x8000u;          // retired in 0.1.282 (decode only when the driver lacks BC): ignored
     static constexpr uint32_t kExpNoRobustImage = 0x100000u;   // VkContext::set_robust_image_off(true)
     static constexpr uint32_t kExpRam8Gb = 0x200000u;          // 8 GB phone: GPU memory balloon + 8 GB budgets
     static constexpr uint32_t kExpArgsRingDelay = 0x400000u;   // args ring chunks idle 16 presents (= marker cyport_args_ring_delay)
-    static constexpr uint32_t kExpTurnipAuto = 0x800000u;      // no forced TU_DEBUG=sysmem (= marker cyport_turnip_gmem)
     static constexpr uint32_t kExpCpuCountShift = 16u;         // bits 16-19: darwin::set_reported_cpu_count, 0 = system
     static constexpr uint32_t kExpCpuCountMask = 0xFu << kExpCpuCountShift;
     static constexpr uint32_t exp_cpu_count(uint32_t flags) { return (flags & kExpCpuCountMask) >> kExpCpuCountShift; }
@@ -93,7 +74,7 @@ struct RunnerConfig {
                                          kAbLegacyRwlock | kAbLegacyObjc | kAbLegacyAdpfMeasure |
                                          kAbLegacyRuntimeThreads | kAbLegacySpatialAudio | kAbLegacyVkDispatch |
                                          kAbLegacyPrivateMapped | kAbLegacyAllocation | kAbLegacyModuleIds | kExpBigCoreAffinity |
-                                         kExpStagedYield | kExpQcomUboCbuffers | kExpBcDecode | kExpNoRobustImage | kExpRam8Gb | kExpArgsRingDelay | kExpTurnipAuto |
+                                         kExpStagedYield | kExpNoRobustImage | kExpRam8Gb | kExpArgsRingDelay |
                                          kExpCpuCountMask;
     uint32_t ab_flags = 0;
 };

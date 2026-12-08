@@ -1,11 +1,12 @@
 <p align="center">
-  <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="CyPort-Android icon">
+  <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="cyport-mali icon">
 </p>
 
-<h1 align="center">CyPort-Android</h1>
+<h1 align="center">cyport-mali</h1>
 
 <p align="center">
-  Runs the <b>macOS (Apple silicon) build of Cyberpunk 2077</b> natively on Android ARM64 phones,<br>
+  Arm Mali / Immortalis-G925 fork of <a href="https://github.com/K1rAQu/CyPort-Android">CyPort-Android</a>.<br>
+  Runs the <b>macOS (Apple silicon) build of Cyberpunk 2077</b> (Mac App Store &amp; GOG 2.5.0) natively on Android ARM64 phones,<br>
   with no CPU emulation and no virtual machine.
 </p>
 
@@ -72,7 +73,7 @@ long first starts while shaders compile, and heat.
 - *Cyberpunk 2077* for **macOS, version 2.5** (the GOG release), optionally with *Phantom Liberty*. The launcher
   needs the installed game folder: the folder that contains `Cyberpunk2077.app`. This project has no installer for the
   `.pkg` files. Install the game the way you normally would and copy that folder to the phone.
-- Default location on the phone: `/sdcard/cyport-android/game`. Another folder can be chosen on the **SYSTEM** tab.
+- Default location on the phone: `/sdcard/cyport-mali/game`. Another folder can be chosen on the **SYSTEM** tab.
 
 **Optional**
 
@@ -84,7 +85,7 @@ long first starts while shaders compile, and heat.
 ## Install and run
 
 1. Build the APK (below), or take one from the releases if there are any. Install it on the phone.
-2. Copy the game folder to `/sdcard/cyport-android/game`, or to another folder that you then choose on the
+2. Copy the game folder to `/sdcard/cyport-mali/game`, or to another folder that you then choose on the
    **SYSTEM** tab.
 3. On the **SYSTEM** tab, grant *All files access*. The runtime needs it to read the game files and write logs.
 4. Tap **Start** on the **GAME** tab. The first start compiles a large number of shaders. Later starts reuse the
@@ -97,7 +98,7 @@ box to see the list of files, grouped by folder. **Check** on the **SYSTEM** tab
 and the voice-over languages are optional: only those that are installed are checked, and the game needs at least
 one voice-over language. `tools/game_manifest.py` writes the list from a complete game folder.
 
-Logs go to the `logs` subfolder of the game folder, for example `/sdcard/cyport-android/game/logs`. The **LOGS** tab
+Logs go to the `logs` subfolder of the game folder, for example `/sdcard/cyport-mali/game/logs`. The **LOGS** tab
 shows the latest one and can share it. Please attach the log when you report a problem.
 
 ## Building

@@ -234,15 +234,11 @@ void set_game_fg(uint32_t engine);
 std::string game_fg_status_text();
 
 
-// The game's MetalFX temporal upscaler (its "MetalFX" resolution scaling) has two implementations (0.1.237):
-// 0 = ours (TAAU + RCAS, shaders/mtlfx_upscale.comp + mtlfx_rcas.comp), 1 = Snapdragon Game Super Resolution 2
-// (shaders/sgsr2_*.comp). Launcher / in-game panel, any thread, before or while the game runs; the next encode switches
-// and starts the new implementation's history afresh.
-void set_mtlfx_upscaler(uint32_t impl);
+// The game's MetalFX temporal upscaler (TAAU + RCAS, shaders/mtlfx_upscale.comp + mtlfx_rcas.comp).
 struct MtlfxUpscaleState {
-    uint32_t chosen = 0;     // set_mtlfx_upscaler
+    uint32_t chosen = 0;
     bool active = false;     // a temporal encode within the last 2 s (the game uses the MetalFX upscaler)
-    uint32_t impl = 0;       // implementation of the last temporal encode (SGSR 2 falls back to ours without vectors)
+    uint32_t impl = 0;
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;  // its frame -> output size
 };
 void get_mtlfx_upscale_state(MtlfxUpscaleState& out);

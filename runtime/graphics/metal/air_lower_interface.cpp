@@ -61,20 +61,31 @@ uint32_t AirLowering::load_compute_builtin_u3(const std::string& s) {
     } else if (s == "air.thread_index_in_threadgroup") {
         id = splat_x(load_u32_builtin(in_lidx));
     } else if (s == "air.thread_index_in_simdgroup" && in_sg_lane) {
-        // 32-lane SIMD-group model (see var_sg_lane): lane within the 32-lane cluster.
-        uint32_t l = spv.alloc_id();
-        spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, l, load_u32_builtin(in_sg_lane), spv.const_u32(31)});
-        id = splat_x(l);
+        const uint32_t sg_w = subgroup_native_size();
+        if (sg_w == 16u || sg_w == 32u) {
+            id = splat_x(load_u32_builtin(in_sg_lane));
+        } else {
+            // 32-lane SIMD-group model (see var_sg_lane): lane within the 32-lane cluster.
+            uint32_t l = spv.alloc_id();
+            spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, l, load_u32_builtin(in_sg_lane), spv.const_u32(31)});
+            id = splat_x(l);
+        }
     } else if (s == "air.simdgroup_index_in_threadgroup" && in_sg_id && in_sg_size && in_sg_lane) {
-        // SubgroupId * (SubgroupSize / 32) + lane / 32.
-        uint32_t per = spv.alloc_id(), base = spv.alloc_id(), cl = spv.alloc_id(), r = spv.alloc_id();
-        spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, per, load_u32_builtin(in_sg_size), spv.const_u32(5)});
-        spv.emit_op(132 /* OpIMul */, {t_u32, base, load_u32_builtin(in_sg_id), per});
-        spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, cl, load_u32_builtin(in_sg_lane), spv.const_u32(5)});
-        spv.emit_op(128 /* OpIAdd */, {t_u32, r, base, cl});
-        id = splat_x(r);
+        const uint32_t sg_w = subgroup_native_size();
+        if (sg_w == 16u || sg_w == 32u) {
+            id = splat_x(load_u32_builtin(in_sg_id));
+        } else {
+            // SubgroupId * (SubgroupSize / 32) + lane / 32.
+            uint32_t per = spv.alloc_id(), base = spv.alloc_id(), cl = spv.alloc_id(), r = spv.alloc_id();
+            spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, per, load_u32_builtin(in_sg_size), spv.const_u32(5)});
+            spv.emit_op(132 /* OpIMul */, {t_u32, base, load_u32_builtin(in_sg_id), per});
+            spv.emit_op(194 /* OpShiftRightLogical */, {t_u32, cl, load_u32_builtin(in_sg_lane), spv.const_u32(5)});
+            spv.emit_op(128 /* OpIAdd */, {t_u32, r, base, cl});
+            id = splat_x(r);
+        }
     } else if (s == "air.threads_per_simdgroup" && in_sg_size) {
-        id = splat_x(spv.const_u32(32));
+        const uint32_t sg_w = subgroup_native_size();
+        id = splat_x(spv.const_u32((sg_w == 16u || sg_w == 32u) ? sg_w : 32u));
     } else if (s == "air.thread_index_in_quadgroup" && in_sg_lane) {
         uint32_t q = spv.alloc_id();
         spv.emit_op(199 /* OpBitwiseAnd */, {t_u32, q, load_u32_builtin(in_sg_lane), spv.const_u32(3)});

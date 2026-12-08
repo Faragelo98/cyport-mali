@@ -50,7 +50,6 @@
 #include "../graphics/metal/metal_api.hpp"
 #include "../graphics/metal/metal_shaders.hpp"
 #include "../graphics/framegen/lsfg_host.hpp"
-#include "../graphics/vulkan/gpu_turbo.hpp"
 #include "../graphics/vulkan/perf_hint.hpp"
 #include "../graphics/metal/spirv_relaxed.hpp"
 #include "../graphics/vulkan/vk_context.hpp"
@@ -252,8 +251,6 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
     const int saved_errno = errno;
     auto* uc = static_cast<ucontext_t*>(uctx_raw);
     const auto self = static_cast<pid_t>(gettid());
-    // The KGSL power setting outlives the process: put it back first, whatever happens below.
-    gfx::vk::restore_gpu_power_signal_safe();
     // One report at a time. A fault inside our own report (same thread) goes straight on to the previous handler;
     // another thread that faults meanwhile waits for the report (up to 2 s, so debuggerd does not stop the process
     // in the middle of it), adds one line and then goes on as well.
@@ -361,9 +358,8 @@ void crash_handler(int sig, siginfo_t* info, void* uctx_raw) {
 // nothing can catch): GPU power management back, the queued log lines out, then the previous action.
 void term_handler(int sig, siginfo_t* info, void* uctx) {
     const int saved_errno = errno;
-    gfx::vk::restore_gpu_power_signal_safe();
     flush_log_from_crash();
-    emit_crash_line("\n[SIGTERM: the process is being stopped; GPU power management restored]\n");
+    emit_crash_line("\n[SIGTERM: the process is being stopped]\n");
     errno = saved_errno;
     chain_to_previous(sig, info, uctx);
 }
@@ -538,7 +534,10 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
             if (i) line += i == 1 ? " | " : " < ";
             line += short_addr(g_sample.frames[i], &guest, &runtime);
         }
-        if (guest || runtime) {
+        const bool interesting = guest || runtime ||
+                                 name.rfind("Game", 0) == 0 || name.rfind("red", 0) == 0 ||
+                                 name.rfind("CyPort", 0) == 0 || name.rfind("mali", 0) == 0;
+        if (interesting) {
             ++shown;
             CYP_LOGW(kTag, "  [tid %d '%s'] %s", static_cast<int>(tid), name.c_str(), line.c_str());
         } else {
@@ -551,16 +550,27 @@ void dump_all_thread_stacks(double stall_s, uint64_t frame, bool compiling) {
 
 void stall_sampler_main() {
     int dumps = 0;
+    int startup_dumps = 0;
     bool in_stall = false;
     int64_t stall_from = 0;  // last_present_ns when the stall was detected
+    const int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
     while (dumps < kMaxStallDumps || in_stall) {
         usleep(250 * 1000);
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
-        if (ps.total_frames == 0 || ps.last_present_ns == 0) continue;
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
+        if (ps.total_frames == 0 || ps.last_present_ns == 0) {
+            const double elapsed_s = static_cast<double>(now - start_ns) * 1e-9;
+            if ((startup_dumps == 0 && elapsed_s >= 20.0) || (startup_dumps == 1 && elapsed_s >= 45.0)) {
+                ++startup_dumps;
+                dump_all_thread_stacks(elapsed_s, 0, ps.compiling_pipeline);
+            }
+            continue;
+        }
         const int64_t gap = now - ps.last_present_ns;
         if (!in_stall && gap >= kStallNs && !ps.surface_lost) {
             in_stall = true;
@@ -894,8 +904,8 @@ bool json_string_array(const std::string& s, size_t open, size_t* close, std::ve
 // its place; the game folder stays read-only. Both arrays are compared with the expected lists first; anything else
 // leaves the game's file in use. apply_cp2077_patches then makes the position -> type formulas count FSR 3. Ran in
 // 0.1.240 (logs 235115, 235340): upscaler set up, Performance 640x360 -> 1280x720, NativeAA at full size.
-void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
-    const std::string src = darwin::remap_darwin_path((cfg.game_root + kMacOptionsSuffix).c_str());
+void prepare_fsr3_upscaler_option(const RunnerConfig& cfg, const std::string& data_root) {
+    const std::string src = darwin::remap_darwin_path((data_root + kMacOptionsSuffix).c_str());
     auto fail = [&](const char* why) {
         CYP_LOGW(kTag, "Resolution Scaling: AMD FSR 3 not added (%s, '%s'); the menu keeps Off / FSR 2 / MetalFX and the "
                  "first run keeps the game's defaults", why, src.c_str());
@@ -978,164 +988,120 @@ void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
 void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
     patch_eor3_without_sha3(main_img);
     patch_frint_without_frintts(main_img);
+    const auto base = static_cast<uintptr_t>(main_img->base);
+    const bool is_appstore =
+        main_img->span_size > 0x05000000ULL &&
+        *reinterpret_cast<const uint32_t*>(base + 0x0000eec8ULL) == 0xd2c00088u &&
+        *reinterpret_cast<const uint32_t*>(base + 0x0000ef08ULL) == 0xd2c00209u;
+    if (is_appstore) {
+        CYP_LOGI(kTag, "Game binary: Mac App Store 2.5.0 build detected");
+    }
     std::vector<VerifiedInsnPatch> patches = {
-        {"pool_16gb_to_4gb", 0x0000ee28ULL, 0xd2c00088u, 0xd2c00028u},
-        {"pool_64gb_to_4gb", 0x0000ee68ULL, 0xd2c00209u, 0xd2c00029u},
-        {"pool_32gb_to_4gb", 0x0000eeacULL, 0xd2c00109u, 0xd2c00029u},
-        {"watchdog_skip",    0x03c567ecULL, 0xf001cc61u, 0x14000018u},
+        {"pool_16gb_to_4gb", is_appstore ? 0x0000eec8ULL : 0x0000ee28ULL, 0xd2c00088u, 0xd2c00028u},
+        {"pool_64gb_to_4gb", is_appstore ? 0x0000ef08ULL : 0x0000ee68ULL, 0xd2c00209u, 0xd2c00029u},
+        {"pool_32gb_to_4gb", is_appstore ? 0x0000ef4cULL : 0x0000eeacULL, 0xd2c00109u, 0xd2c00029u},
+        {"watchdog_skip", is_appstore ? 0x03accdd4ULL : 0x03c567ecULL, is_appstore ? 0xb001d961u : 0xf001cc61u,
+         0x14000018u},
     };
     if (ray_tracing) {
-        // The game's device capability function (0x103a71c04..0x103a71d5c) allows ray tracing only when
-        // recommendedMaxWorkingSetSize is above 0x1800FFFFF (about 6 GiB): `cmp x9, x25 ; ccmp w8, #0, #4, hi`. The
-        // runtime reports 3 GiB on purpose (the same value sizes the game's heaps, and it marks the device as low
-        // on memory below that threshold), so that one comparison becomes `cmp x9, #0`: any non-zero working set
-        // passes, and the other conditions (supportsRaytracing, device name, OS version) stay.
-        patches.push_back({"rt_working_set_gate", 0x03a71d20ULL, 0xeb19013fu, 0xf100013fu});
+        patches.push_back({"rt_working_set_gate", is_appstore ? 0x044b34f0ULL : 0x03a71d20ULL, 0xeb19013fu, 0xf100013fu});
     }
-    const auto base = static_cast<uintptr_t>(main_img->base);
     std::vector<VerifiedInsnPatch> fsr3_upscaler_group;  // FSR 3 in Resolution Scaling, one group after the single patches
     {
-        // The same device capability function stores "MetalFX Frame Interpolation supported" (device data + 0x10,
-        // read by GetHardwareMFXFrameInterpolationSupport 0x1045ff5e8) as (operatingSystemVersion.major > 26):
-        // `cmp x8, #0x1a ; cset w8, gt ; ... ; strb w8, [x24, #0x10]` at 0x103a71dac..0x103a71db8. The runtime
-        // reports macOS 15.5, so the game never offers MetalFX in its Frame Generation setting. Only the cset
-        // becomes `mov w8, #1`; the denoiser flag next to it (+0xf, from the same version) stays 0, and the
-        // reported OS version does not change (other paths depend on it). The neighbouring instructions are
-        // compared first, so another build of the game is left alone.
-        const auto* w = reinterpret_cast<const uint32_t*>(base + 0x03a71dacULL);
+        const uint64_t mfx_off = is_appstore ? 0x044b357cULL : 0x03a71dacULL;
+        const auto* w = reinterpret_cast<const uint32_t*>(base + mfx_off);
         if (w[0] == 0xf100691fu && w[3] == 0x39004308u) {
-            patches.push_back({"metalfx_frame_interpolation_supported", 0x03a71db0ULL, 0x1a9fd7e8u, 0x52800028u});
+            patches.push_back({"metalfx_frame_interpolation_supported", mfx_off + 4, 0x1a9fd7e8u, 0x52800028u});
         } else {
-            CYP_LOGW(kTag, "MetalFX frame generation: the capability code at 0x103a71dac is not the expected one "
-                     "(0x%08x, 0x%08x); not patched", w[0], w[3]);
+            CYP_LOGW(kTag, "MetalFX frame generation: the capability code at 0x%llx is not the expected one "
+                     "(0x%08x, 0x%08x); not patched", static_cast<unsigned long long>(0x100000000ULL + mfx_off), w[0], w[3]);
         }
     }
     {
-        // FSR 3 frame generation is always offered (0.1.243, the player's wish; 0.1.238-0.1.242 behind a launcher test
-        // switch, 0.1.182-0.1.237 hidden from the list by the 32-word group hide_fsr3, see docs/workarounds.md item 43).
-        // GetAvailableFrameGenerationTechniques (0x1047bc3ac) lists "Off" and "FSR3" unconditionally and "MetalFX" when
-        // supported (patch above). The renderer (0x10458c888..0x10458c89c, the only caller of the FSR 3 manager's Reset)
-        // turns FSR 3 FG on only when the mode at start AND the requested type are both 2. The requested type is a
-        // FrameGenerationType (FSR3 = 2), but the mode at start is the setting's POSITION in
-        // GetAllFrameGenerationTechniques, which this macOS build fills with "Off", "FSR3", "MetalFX": FSR 3 is position
-        // 1, so the two never match. It is also fixed at start-up: a player who starts with MetalFX (position 2) and
-        // picks FSR 3 in the menu gets nothing (0.1.238, log 231713). The accessor FrameGenerationModeOnStart
-        // (0x104606c68) has two callers, both here (== 2 and == 3); the stored byte (renderer + 0x7d74, written at
-        // 0x1045fcf1c) is otherwise only copied into a settings snapshot. So the start-mode condition is dropped: the
-        // `b.ne` after `bl 0x104606c68 ; cmp w0, #2` becomes a nop, and FSR 3 FG follows the requested type alone
-        // (`cmp w21, #2`), like the MetalFX path does. MetalFX (5) and Off (0) still fail that check. The frame
-        // generator gets its render sizes only from the FSR 3 upscaler (UpscalingType 3 runs the manager's Upscale).
         constexpr uint32_t kNop = 0xd503201fu;
-        if (*reinterpret_cast<const uint32_t*>(base + 0x0458c88cULL) == 0x9401e8f7u &&
-            *reinterpret_cast<const uint32_t*>(base + 0x0458c890ULL) == 0x7100081fu &&
-            *reinterpret_cast<const uint32_t*>(base + 0x0458c898ULL) == 0x71000abfu) {
-            patches.push_back({"fsr3_fg_ignore_mode_at_start", 0x0458c894ULL, 0x54000221u, kNop});
+        const uint64_t fg_off = is_appstore ? 0x04cec714ULL : 0x0458c88cULL;
+        const uint32_t fg_bl = is_appstore ? 0x9401e87eu : 0x9401e8f7u;
+        if (*reinterpret_cast<const uint32_t*>(base + fg_off) == fg_bl &&
+            *reinterpret_cast<const uint32_t*>(base + fg_off + 4) == 0x7100081fu &&
+            *reinterpret_cast<const uint32_t*>(base + fg_off + 12) == 0x71000abfu) {
+            patches.push_back({"fsr3_fg_ignore_mode_at_start", fg_off + 8, 0x54000221u, kNop});
             CYP_LOGI(kTag, "FSR 3 frame generation: offered in the Frame Generation list and follows the menu without "
                      "the start-up mode; it needs Graphics -> Resolution Scaling = AMD FSR 3");
         } else {
-            CYP_LOGW(kTag, "FSR 3 frame generation: the renderer's check at 0x10458c88c..0x10458c898 is not the "
-                     "expected code; not patched (the game will not switch FSR 3 FG on)");
+            CYP_LOGW(kTag, "FSR 3 frame generation: the renderer's check at 0x%llx is not the expected code; not patched",
+                     static_cast<unsigned long long>(0x100000000ULL + fg_off));
         }
     }
-    // FSR 3 in Resolution Scaling (prepare_fsr3_upscaler_option served options.json with Off / FSR2 / FSR3 / MetalFX).
-    // Two copies of the list position -> UpscalingType formula, in GetUpscalingType (0x1047bd45c) and
-    // OnResolutionScalingChanged (0x1047c03dc): `csinc w8, wzr, wP, eq ; cmp w8, #2 ; cinc wT, w8, hi ; ...` count Off 0
-    // and FSR2 2, then skip type 3 (FSR 3) and, without FSR 4, types 4..6, so position 2 is MetalFX (7). The `cinc` that
-    // skips type 3 becomes `mov wT, w8`: position 2 -> 3 (FSR 3), position 3 -> 7 (MetalFX). The way back
-    // (SetResolutionScaling 0x1047ba980) already gives 3 -> 2 and clamps MetalFX to the last position. The graphics
-    // presets (SetResolutionScalingBasedOnPreset 0x1047ba3d8) set position 1 for a preset with FSR 2 and
-    // SetResolutionScaling(7) - the last position - for one with MetalFX (no longer called with the FSR 3 upscaler
-    // listed: presets_keep_upscaler below). FSR 4 (renderer vtable +0x60) is never
-    // supported here (the runtime reports macOS 15); with it, position 3 would be FSR 4. The `cmp w8, #2` before each
-    // word is compared as well; on any mismatch the game's options.json is served again, so the menu and the formula
-    // never disagree.
     std::vector<VerifiedInsnPatch> first_run_group;  // first-run defaults, only together with the upscaler group
     std::vector<VerifiedInsnPatch> preset_group;     // quick presets leave the upscaler alone, same condition
     if (g_fsr3_upscaler_listed.load(std::memory_order_relaxed)) {
-        if (*reinterpret_cast<const uint32_t*>(base + 0x047bd4d0ULL) == 0x7100091fu &&
-            *reinterpret_cast<const uint32_t*>(base + 0x047c03e4ULL) == 0x7100091fu) {
+        const uint64_t up1_off = is_appstore ? 0x01013cb8ULL : 0x047bd4d0ULL;
+        const uint64_t up2_off = is_appstore ? 0x01016bccULL : 0x047c03e4ULL;
+        if (*reinterpret_cast<const uint32_t*>(base + up1_off) == 0x7100091fu &&
+            *reinterpret_cast<const uint32_t*>(base + up2_off) == 0x7100091fu) {
             fsr3_upscaler_group = {
-                {"upscaler_pos_to_type_fsr3_1", 0x047bd4d4ULL, 0x1a889513u, 0x2a0803f3u},
-                {"upscaler_pos_to_type_fsr3_2", 0x047c03e8ULL, 0x1a889515u, 0x2a0803f5u},
+                {"upscaler_pos_to_type_fsr3_1", up1_off + 4, 0x1a889513u, 0x2a0803f3u},
+                {"upscaler_pos_to_type_fsr3_2", up2_off + 4, 0x1a889515u, 0x2a0803f5u},
             };
         } else {
             darwin::set_game_file_override(kMacOptionsSuffix, "");
-            CYP_LOGW(kTag, "Resolution Scaling: the formulas at 0x1047bd4d0 / 0x1047c03e4 are not the expected code; "
-                     "AMD FSR 3 not added (the game's options.json is used)");
+            CYP_LOGW(kTag, "Resolution Scaling: the formulas at 0x%llx / 0x%llx are not the expected code; "
+                     "AMD FSR 3 not added (the game's options.json is used)",
+                     static_cast<unsigned long long>(0x100000000ULL + up1_off),
+                     static_cast<unsigned long long>(0x100000000ULL + up2_off));
         }
-        // First-run defaults (the player's wish, 2026-12-02): AMD FSR 3, quality "Quality", no frame generation.
-        // SelectQualityLevel (0x1047d487c) calls OnDetectCapabilitiesOnFreshStart_GraphicsTab (0x1047c2a2c) only when
-        // InGameConfig::IsFirstRun; that function sets list settings to their LAST position (`ldr w8, [xV, #0x9c]`
-        // = the value count ; `cmp w8, #1 ; csinc w8, w8, wzr, lt ; sub w8, w8, #1`): the FSR 2 and FSR 3 quality
-        // lists (CNames from the globals 0x109665420 "FSR2" / 0x109665428 "FSR3", filled at 0x1047c7cdc / 0x1047c7d54)
-        // to "Dynamic", Resolution Scaling to MetalFX, Frame Generation to MetalFX. The three `sub` become a fixed
-        // position: FSR 3 quality 2 ("Quality" of Auto / NativeAA / Quality / ..., checked in options.json), Resolution
-        // Scaling 2 (FSR 3 in the served list), Frame Generation 0 ("Off" heads the list in every variant). The
-        // instruction that names each variable is compared too (ldr x1, [x22, #0x218] for FSR3; the top movk of the
-        // ResolutionScaling / FrameGeneration CName).
-        // The same start then applies the detected quick preset, and its preset-change listener (0x104609e80 ->
-        // OnPresetChanged 0x1047bf7b0, the Apple Silicon preset: GetRenderSettings_AppleSilicon, upscaler type 7 at
-        // +0x19c) writes Resolution Scaling TWICE, so MetalFX replaced the first-run FSR 3:
-        //  1. MapRenderingSettingsToInGameSettings (0x1047d61f4, called only from OnPresetChanged at 0x1047bf864) ends
-        //     with `ResolutionScaling = min(settings +0x19c, count - 1)` - the TYPE used as a list position, so 7 is
-        //     clamped to the last position, MetalFX - through the list setter 0x1012d35dc (`bl` at 0x1047d7410), then
-        //     the FSR 2 / MetalFX quality lists from +0x184 / +0x198;
-        //  2. SetResolutionScalingBasedOnPreset (0x1047ba3d8; its only caller is the `bl` at 0x1047bf874) sets the
-        //     upscaler again from the same +0x19c (2 -> FSR 2, 7 -> MetalFX, else Off).
-        // Log 005937 (0.1.241): all three first_run_* patches applied, MetalFX temporal scaler 12 s later. 0.1.242 NOPed
-        // only call 2 and log 081603 (0.1.243, first run) still had MetalFX from call 1 - which therefore is the LAST
-        // write of the first run. 0.1.244 NOPed call 1 as well and log 082628 (first run) had NO upscaler (type 0,
-        // "Off" in the menu) until the player picked FSR 3: something between the first-run function and the preset
-        // leaves Off, and on the Mac only the preset's write covered it (the FSR 3 quality from first_run_fsr3_quality
-        // did survive: "quality 1" = 1280x720 from 1080p). So call 1 now sets FSR 3 instead of the preset's type:
-        // `ldrb w8, [x19, #0x19c]` -> `mov w8, #2` (presets_upscaler_fsr3; the following `min(w8, count - 1)`, the
-        // empty-list -1 and the setter are kept), and call 2 stays a NOP (presets_keep_upscaler). A quick preset - on the
-        // first run, on "restore defaults" or picked in the menu - selects AMD FSR 3 as the game's presets selected
-        // MetalFX before. Normal launches do not apply a preset (logs 002942 / 003651 / 080326 / 080738 with saved
-        // settings: FSR 3 from the start on 0.1.241-0.1.242). The words around each site are compared too: the
-        // ResolutionScaling CName (movz/movk), the list lookup, the argument move and the setter call after the load;
-        // the MapRenderingSettingsToInGameSettings call, argument moves and the notification around call 2.
         const auto word = [base](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
         if (!fsr3_upscaler_group.empty()) {
-            const bool map_site = word(0x047d73d4ULL) == 0xd28b1308u && word(0x047d73e0ULL) == 0xf2f32248u &&
-                                  word(0x047d73e8ULL) == 0xaa1503e0u && word(0x047d73ecULL) == 0x972bb6f4u &&
-                                  word(0x047d73f4ULL) == 0xb9409c09u && word(0x047d740cULL) == 0xaa1403e2u &&
-                                  word(0x047d7410ULL) == 0x972bf073u && word(0x047d7414ULL) == 0x3940a2e8u;
-            const bool by_preset_site = word(0x047bf864ULL) == 0x94005a64u && word(0x047bf868ULL) == 0x910843e0u &&
-                                        word(0x047bf86cULL) == 0xaa1403e1u && word(0x047bf870ULL) == 0xaa1303e2u &&
-                                        word(0x047bf878ULL) == 0xaa1503e0u && word(0x047bf87cULL) == 0x528000c1u;
+            const bool map_site = is_appstore
+                ? (word(0x0103072cULL) == 0xd28b1308u && word(0x01030738ULL) == 0xf2f32248u &&
+                   word(0x01030740ULL) == 0xaa1503e0u && word(0x01030744ULL) == 0x94c15294u &&
+                   word(0x0103074cULL) == 0xb9409c09u && word(0x01030764ULL) == 0xaa1403e2u &&
+                   word(0x01030768ULL) == 0x97ffb35eu && word(0x0103076cULL) == 0x3940a2e8u)
+                : (word(0x047d73d4ULL) == 0xd28b1308u && word(0x047d73e0ULL) == 0xf2f32248u &&
+                   word(0x047d73e8ULL) == 0xaa1503e0u && word(0x047d73ecULL) == 0x972bb6f4u &&
+                   word(0x047d73f4ULL) == 0xb9409c09u && word(0x047d740cULL) == 0xaa1403e2u &&
+                   word(0x047d7410ULL) == 0x972bf073u && word(0x047d7414ULL) == 0x3940a2e8u);
+            const bool by_preset_site = is_appstore
+                ? (word(0x0101604cULL) == 0x94006540u && word(0x01016050ULL) == 0x910843e0u &&
+                   word(0x01016054ULL) == 0xaa1403e1u && word(0x01016058ULL) == 0xaa1303e2u &&
+                   word(0x01016060ULL) == 0xaa1503e0u && word(0x01016064ULL) == 0x528000c1u)
+                : (word(0x047bf864ULL) == 0x94005a64u && word(0x047bf868ULL) == 0x910843e0u &&
+                   word(0x047bf86cULL) == 0xaa1403e1u && word(0x047bf870ULL) == 0xaa1303e2u &&
+                   word(0x047bf878ULL) == 0xaa1503e0u && word(0x047bf87cULL) == 0x528000c1u);
             if (map_site && by_preset_site) {
                 preset_group = {
-                    {"presets_upscaler_fsr3", 0x047d73f0ULL, 0x39467268u, 0x52800048u},
-                    {"presets_keep_upscaler", 0x047bf874ULL, 0x97ffead9u, 0xd503201fu},
+                    {"presets_upscaler_fsr3", is_appstore ? 0x01030748ULL : 0x047d73f0ULL, 0x39467268u, 0x52800048u},
+                    {"presets_keep_upscaler", is_appstore ? 0x0101605cULL : 0x047bf874ULL, 0x97ffead9u, 0xd503201fu},
                 };
             } else {
                 CYP_LOGW(kTag, "Quick presets: %s is not the expected code; presets keep setting the upscaler (MetalFX)",
-                         map_site ? "OnPresetChanged at 0x1047bf864..0x1047bf87c"
-                                  : "MapRenderingSettingsToInGameSettings at 0x1047d73d4..0x1047d7414");
+                         map_site ? "OnPresetChanged" : "MapRenderingSettingsToInGameSettings");
             }
         }
-        const bool rs_site = word(0x047c2be0ULL) == 0xf2f32248u && word(0x047c2c08ULL) == 0xb9409e88u &&
-                             word(0x047c2c0cULL) == 0x7100051fu && word(0x047c2c10ULL) == 0x1a9fb508u;
-        const bool fg_site = word(0x047c2c6cULL) == 0xf2e359c8u && word(0x047c2c8cULL) == 0xb9409e88u &&
-                             word(0x047c2c90ULL) == 0x7100051fu && word(0x047c2c94ULL) == 0x1a9fb508u;
-        const bool q_site = word(0x047c2b48ULL) == 0xf9410ec1u && word(0x047c2b68ULL) == 0xf2e92828u &&
-                            word(0x047c2b7cULL) == 0xb9409ea8u && word(0x047c2b80ULL) == 0x7100051fu &&
-                            word(0x047c2b84ULL) == 0x1a9fb508u;
+        const uint64_t rs_off = is_appstore ? 0x010193c8ULL : 0x047c2be0ULL;
+        const uint64_t fg_s_off = is_appstore ? 0x01019454ULL : 0x047c2c6cULL;
+        const uint64_t q_off = is_appstore ? 0x01019330ULL : 0x047c2b48ULL;
+        const bool rs_site = word(rs_off) == 0xf2f32248u && word(rs_off + 0x28) == 0xb9409e88u &&
+                             word(rs_off + 0x2c) == 0x7100051fu && word(rs_off + 0x30) == 0x1a9fb508u;
+        const bool fg_site = word(fg_s_off) == 0xf2e359c8u && word(fg_s_off + 0x20) == 0xb9409e88u &&
+                             word(fg_s_off + 0x24) == 0x7100051fu && word(fg_s_off + 0x28) == 0x1a9fb508u;
+        const bool q_site = word(q_off) == 0xf9410ec1u && word(q_off + 0x20) == 0xf2e92828u &&
+                            word(q_off + 0x34) == 0xb9409ea8u && word(q_off + 0x38) == 0x7100051fu &&
+                            word(q_off + 0x3c) == 0x1a9fb508u;
         if (!fsr3_upscaler_group.empty() && rs_site && fg_site) {
             first_run_group = {
-                {"first_run_upscaler_fsr3", 0x047c2c14ULL, 0x51000508u, 0x52800048u},
-                {"first_run_frame_generation_off", 0x047c2c98ULL, 0x51000508u, 0x52800008u},
+                {"first_run_upscaler_fsr3", rs_off + 0x34, 0x51000508u, 0x52800048u},
+                {"first_run_frame_generation_off", fg_s_off + 0x2c, 0x51000508u, 0x52800008u},
             };
             if (q_site && g_fsr3_quality_list_known.load(std::memory_order_relaxed)) {
-                first_run_group.push_back({"first_run_fsr3_quality", 0x047c2b88ULL, 0x51000508u, 0x52800048u});
+                first_run_group.push_back({"first_run_fsr3_quality", q_off + 0x40, 0x51000508u, 0x52800048u});
             } else {
-                CYP_LOGW(kTag, "First-run defaults: the FSR 3 quality site at 0x1047c2b48..0x1047c2b88 or the quality "
-                         "list is not the expected one; the first run keeps the game's FSR 3 quality");
+                CYP_LOGW(kTag, "First-run defaults: the FSR 3 quality site or the quality list is not the expected one; "
+                         "the first run keeps the game's FSR 3 quality");
             }
         } else if (!fsr3_upscaler_group.empty()) {
-            CYP_LOGW(kTag, "First-run defaults: OnDetectCapabilitiesOnFreshStart_GraphicsTab at 0x1047c2be0..0x1047c2c98 "
-                     "is not the expected code; the first run keeps the game's defaults (MetalFX)");
+            CYP_LOGW(kTag, "First-run defaults: OnDetectCapabilitiesOnFreshStart_GraphicsTab is not the expected code; "
+                     "the first run keeps the game's defaults (MetalFX)");
         }
     }
     for (const auto& p : patches) {
@@ -1188,28 +1154,50 @@ bool apply_texture_mip_floor(loader::LoadedImage* main_img, int floor) {
     if (floor <= 0) return true;
     const auto base = static_cast<uintptr_t>(main_img->base);
     const auto word = [base](uint64_t off) { return *reinterpret_cast<const uint32_t*>(base + off); };
-    if (word(0x047d46bcULL) != 0x71000a7fu || word(0x047d46e4ULL) != 0x1400001du ||
-        word(0x047d4750ULL) != 0x9002aa4au || word(0x047d4754ULL) != 0x791b6149u ||
-        word(0x047d4794ULL) != 0x39004109u) {
-        CYP_LOGW(kTag, "Texture mip floor: SelectTextureQualityLevel at 0x1047d46bc..0x1047d4794 is not the expected "
-                 "code; not patched (the game's Texture Quality alone decides)");
+    const bool gog_match = word(0x047d46bcULL) == 0x71000a7fu && word(0x047d46e4ULL) == 0x1400001du &&
+                           word(0x047d4750ULL) == 0x9002aa4au && word(0x047d4754ULL) == 0x791b6149u &&
+                           word(0x047d4794ULL) == 0x39004109u;
+    const bool appstore_match = main_img->span_size > 0x0102db00ULL &&
+                                word(0x0102da10ULL) == 0x71000a7fu && word(0x0102da38ULL) == 0x1400001du &&
+                                word(0x0102daa4ULL) == 0xf003750au && word(0x0102daa8ULL) == 0x79182149u &&
+                                word(0x0102dae8ULL) == 0x39004109u;
+    if (!gog_match && !appstore_match) {
+        CYP_LOGW(kTag, "Texture mip floor: SelectTextureQualityLevel is not the expected code; not patched");
         return false;
     }
     const auto mov_w9 = [](uint32_t imm) { return 0x52800009u | (imm << 5); };
     const uint32_t f = static_cast<uint32_t>(std::min(floor, 4));
-    std::vector<VerifiedInsnPatch> group = {
-        {"tex_mip_floor_high", 0x047d46dcULL, 0x9002aa49u, mov_w9(f)},
-        {"tex_mip_floor_high_store", 0x047d46e0ULL, 0x791b613fu, 0x1400001cu},  // b 0x1047d4750
-        {"tex_mip_floor_console", 0x047d472cULL, 0x52802009u, mov_w9(0x100 + f)},
-        {"tex_mip_floor_auto_6gib", 0x047d4784ULL, 0x1a9f27e9u, mov_w9(f)},     // was cset w9, lo (0 or 1)
-    };
-    if (f >= 2) {
-        group.push_back({"tex_mip_floor_medium", 0x047d4734ULL, 0x52800029u, mov_w9(f)});
-        group.push_back({"tex_mip_floor_console_safe", 0x047d474cULL, 0x52802029u, mov_w9(0x100 + f)});
-    }
-    if (f >= 3) {
-        group.push_back({"tex_mip_floor_low", 0x047d46fcULL, 0x52800049u, mov_w9(f)});
-        group.push_back({"tex_mip_floor_auto_4gib", 0x047d4778ULL, 0x52800049u, mov_w9(f)});
+    std::vector<VerifiedInsnPatch> group;
+    if (appstore_match) {
+        group = {
+            {"tex_mip_floor_high", 0x0102da30ULL, 0xf0037509u, mov_w9(f)},
+            {"tex_mip_floor_high_store", 0x0102da34ULL, 0x7918213fu, 0x1400001cu},
+            {"tex_mip_floor_console", 0x0102da80ULL, 0x52802009u, mov_w9(0x100 + f)},
+            {"tex_mip_floor_auto_6gib", 0x0102dad8ULL, 0x1a9f27e9u, mov_w9(f)},
+        };
+        if (f >= 2) {
+            group.push_back({"tex_mip_floor_medium", 0x0102da88ULL, 0x52800029u, mov_w9(f)});
+            group.push_back({"tex_mip_floor_console_safe", 0x0102daa0ULL, 0x52802029u, mov_w9(0x100 + f)});
+        }
+        if (f >= 3) {
+            group.push_back({"tex_mip_floor_low", 0x0102da50ULL, 0x52800049u, mov_w9(f)});
+            group.push_back({"tex_mip_floor_auto_4gib", 0x0102daccULL, 0x52800049u, mov_w9(f)});
+        }
+    } else {
+        group = {
+            {"tex_mip_floor_high", 0x047d46dcULL, 0x9002aa49u, mov_w9(f)},
+            {"tex_mip_floor_high_store", 0x047d46e0ULL, 0x791b613fu, 0x1400001cu},
+            {"tex_mip_floor_console", 0x047d472cULL, 0x52802009u, mov_w9(0x100 + f)},
+            {"tex_mip_floor_auto_6gib", 0x047d4784ULL, 0x1a9f27e9u, mov_w9(f)},
+        };
+        if (f >= 2) {
+            group.push_back({"tex_mip_floor_medium", 0x047d4734ULL, 0x52800029u, mov_w9(f)});
+            group.push_back({"tex_mip_floor_console_safe", 0x047d474cULL, 0x52802029u, mov_w9(0x100 + f)});
+        }
+        if (f >= 3) {
+            group.push_back({"tex_mip_floor_low", 0x047d46fcULL, 0x52800049u, mov_w9(f)});
+            group.push_back({"tex_mip_floor_auto_4gib", 0x047d4778ULL, 0x52800049u, mov_w9(f)});
+        }
     }
     if (!apply_patch_group(base, group.data(), group.size(), "texture_mip_floor")) {
         CYP_LOGW(kTag, "Texture mip floor: patch refused (see above); the game's Texture Quality alone decides");
@@ -1260,6 +1248,7 @@ bool apply_texture_mip_floor(loader::LoadedImage* main_img, int floor) {
 namespace fsr3_fg_sizes {
 
 uintptr_t g_base = 0;
+uint64_t g_renderer_ptr_off = 0x09d239a8ULL;
 int g_probe[2] = {-1, -1};  // its own pipe: the hook runs on the game's render thread, the state log on its own
 std::mutex g_mtx;
 uint32_t g_last_written[4] = {};  // under g_mtx
@@ -1276,7 +1265,7 @@ bool peek(uintptr_t addr, void* out, size_t len) {
 void on_mtlfx_temporal(uint32_t tex_w, uint32_t tex_h, uint32_t content_w, uint32_t content_h, uint32_t out_w,
                        uint32_t out_h) {
     std::lock_guard lk(g_mtx);
-    const auto renderer = *reinterpret_cast<const uintptr_t*>(g_base + 0x09d239a8ULL);
+    const auto renderer = *reinterpret_cast<const uintptr_t*>(g_base + g_renderer_ptr_off);
     uintptr_t mgr = 0;
     if (!renderer || !peek(renderer + 0x7678, &mgr, sizeof(mgr)) || !mgr) return;
     uint8_t f[0x50] = {};  // manager + 0x190000 + 0x2a0 .. 0x2ef
@@ -1303,21 +1292,23 @@ void on_mtlfx_temporal(uint32_t tex_w, uint32_t tex_h, uint32_t content_w, uint3
 }
 
 // The code that defines the four fields, word by word: Upscale's stores and PrepareFrameGeneration's loads.
-bool install(uintptr_t base) {
+bool install(uintptr_t base, uint64_t renderer_ptr_off) {
     struct Word {
         uint64_t off;
         uint32_t word;
     };
+    const uint64_t shift = (base && *reinterpret_cast<const uint32_t*>(base + 0x04af5bd8ULL) == 0x91464278u)
+                             ? 0x00760098ULL : 0ULL;
     static const Word kWords[] = {
-        {0x04395b40ULL, 0x91464278u},  // Upscale: add x24, x19, #0x190, lsl #12
-        {0x04395b84ULL, 0xb902e308u},  //   str w8, [x24, #0x2e0]
-        {0x04395b8cULL, 0xb902e708u},  //   str w8, [x24, #0x2e4]
-        {0x04395b90ULL, 0xfc42c120u},  //   ldur d0, [x9, #0x2c]
-        {0x04395b94ULL, 0xfd017700u},  //   str d0, [x24, #0x2e8]
-        {0x04397800ULL, 0x91464018u},  // PrepareFrameGeneration: add x24, x0, #0x190, lsl #12
-        {0x04397830ULL, 0xb942eb17u},  //   ldr w23, [x24, #0x2e8]
-        {0x04397834ULL, 0xb942ef1au},  //   ldr w26, [x24, #0x2ec]
-        {0x04397858ULL, 0xfd417301u},  //   ldr d1, [x24, #0x2e0]
+        {0x04395b40ULL + shift, 0x91464278u},  // Upscale: add x24, x19, #0x190, lsl #12
+        {0x04395b84ULL + shift, 0xb902e308u},  //   str w8, [x24, #0x2e0]
+        {0x04395b8cULL + shift, 0xb902e708u},  //   str w8, [x24, #0x2e4]
+        {0x04395b90ULL + shift, 0xfc42c120u},  //   ldur d0, [x9, #0x2c]
+        {0x04395b94ULL + shift, 0xfd017700u},  //   str d0, [x24, #0x2e8]
+        {0x04397800ULL + shift, 0x91464018u},  // PrepareFrameGeneration: add x24, x0, #0x190, lsl #12
+        {0x04397830ULL + shift, 0xb942eb17u},  //   ldr w23, [x24, #0x2e8]
+        {0x04397834ULL + shift, 0xb942ef1au},  //   ldr w26, [x24, #0x2ec]
+        {0x04397858ULL + shift, 0xfd417301u},  //   ldr d1, [x24, #0x2e0]
     };
     for (const Word& w : kWords) {
         uint32_t v = 0;
@@ -1334,6 +1325,7 @@ bool install(uintptr_t base) {
         return false;
     }
     g_base = base;
+    g_renderer_ptr_off = renderer_ptr_off;
     gfx::metal::set_mtlfx_temporal_hook(&on_mtlfx_temporal);
     CYP_LOGI(kTag, "FSR 3 frame generation over the MetalFX upscaler (ours / SGSR 2): the generator's sizes are filled "
              "at every MetalFX encode while FSR 3 frame generation is on and FSR 3's upscaler is not in use");
@@ -1380,27 +1372,32 @@ void install(uintptr_t dev_ptr_addr, uint64_t object_off) {
 }  // namespace fsr3_fg_presenting
 
 void start_frame_generation_state_log(loader::LoadedImage* main_img) {
-    static const uint32_t kAccessor[6] = {0xb002fda8u, 0xf940d508u, 0x529d7a49u, 0x72a021e9u, 0x38696900u, 0xd65f03c0u};
-    constexpr uint64_t kAccessorOff = 0x03a73618ULL, kDevicePtrOff = 0x09a281a8ULL, kObjectOff = 0x10fea68ULL;
+    static const uint32_t kAccessorGog[6] = {0xb002fda8u, 0xf940d508u, 0x529d7a49u, 0x72a021e9u, 0x38696900u, 0xd65f03c0u};
+    static const uint32_t kAccessorApp[6] = {0xf001d968u, 0xf946ed08u, 0x529d7a49u, 0x72a021e9u, 0x38696900u, 0xd65f03c0u};
     const auto base = static_cast<uintptr_t>(main_img->base);
-    if (main_img->span_size < 0x09d239b0ULL ||
-        std::memcmp(reinterpret_cast<const void*>(base + kAccessorOff), kAccessor, sizeof(kAccessor)) != 0) {
-        CYP_LOGW(kTag, "Game frame generation state: the accessor at 0x103a73618 is not the expected code, the state "
-                 "is not logged");
+    const bool gog_acc = main_img->span_size >= 0x09d239b0ULL &&
+                         std::memcmp(reinterpret_cast<const void*>(base + 0x03a73618ULL), kAccessorGog, sizeof(kAccessorGog)) == 0;
+    const bool app_acc = main_img->span_size >= 0x07fe3de0ULL &&
+                         std::memcmp(reinterpret_cast<const void*>(base + 0x044b4d94ULL), kAccessorApp, sizeof(kAccessorApp)) == 0;
+    if (!gog_acc && !app_acc) {
+        CYP_LOGW(kTag, "Game frame generation state: the accessor is not the expected code, the state is not logged");
         return;
     }
+    const uint64_t kDevicePtrOff = app_acc ? 0x07fe3dd8ULL : 0x09a281a8ULL;
+    const uint64_t kRendererPtrOff = app_acc ? 0x07ed7808ULL : 0x09d239a8ULL;
+    constexpr uint64_t kObjectOff = 0x10fea68ULL;
     fsr3_fg_presenting::install(base + kDevicePtrOff, kObjectOff);  // the accessor above reads the same pointer
-    // mov w8, #0x7d74 ; ldrb w0, [x0, x8] ; ret | adrp x23, 0x109d23000 ; add x23, x23, #0x9a8 |
-    // ldr x20, [x0, #0x7678] | add x8, x0, #0x190000 ; ldrb w9, [x8, #0x2c1]
     struct Expect {
         uint64_t off;
         uint32_t words[3];
         uint32_t count;
     };
-    static const Expect kUpper[] = {{0x04606c68ULL, {0x528fae88u, 0x38686800u, 0xd65f03c0u}, 3},
-                                    {0x0458c6b4ULL, {0xf002bcb7u, 0x9126a2f7u, 0}, 2},
-                                    {0x0458c880ULL, {0xf97b3c14u, 0, 0}, 1},
-                                    {0x043959f8ULL, {0x91464008u, 0x394b0509u, 0}, 2}};
+    const Expect kUpper[] = {
+        {app_acc ? 0x04d6690cULL : 0x04606c68ULL, {0x528fae88u, 0x38686800u, 0xd65f03c0u}, 3},
+        {app_acc ? 0x04cec53cULL : 0x0458c6b4ULL, {app_acc ? 0xf0018f57u : 0xf002bcb7u, app_acc ? 0x912022f7u : 0x9126a2f7u, 0}, 2},
+        {app_acc ? 0x04cec708ULL : 0x0458c880ULL, {0xf97b3c14u, 0, 0}, 1},
+        {app_acc ? 0x04af5a90ULL : 0x043959f8ULL, {0x91464008u, 0x394b0509u, 0}, 2},
+    };
     bool upper_known = true;
     for (const Expect& e : kUpper) {
         upper_known = upper_known && std::memcmp(reinterpret_cast<const void*>(base + e.off), e.words, e.count * 4) == 0;
@@ -1409,7 +1406,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
         CYP_LOGW(kTag, "Game frame generation state: the renderer's code is not the expected one, only the GPU layer's "
                  "state is logged");
     } else {
-        fsr3_fg_sizes::install(base);  // the renderer -> FSR 3 manager path above is verified
+        fsr3_fg_sizes::install(base, kRendererPtrOff);  // the renderer -> FSR 3 manager path above is verified
     }
     // The two root pointers live in the image's __DATA (mapped for the whole run); everything behind them is game heap
     // that the game frees and re-creates (settings changes, shutdown). Those reads go through a pipe (write(2)
@@ -1419,7 +1416,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
         CYP_LOGW(kTag, "Game frame generation state: pipe2 failed (errno %d), the state is not logged", errno);
         return;
     }
-    std::thread([base, upper_known, probe] {
+    std::thread([base, upper_known, probe, kRendererPtrOff, kDevicePtrOff] {
         auto peek = [&probe](uintptr_t addr, void* out, size_t len) {
             const ssize_t w = ::write(probe[1], reinterpret_cast<const void*>(addr), len);
             if (w <= 0) return false;
@@ -1435,7 +1432,7 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
             std::this_thread::sleep_for(std::chrono::milliseconds(tick < 600 ? 50 : 2000));
             uint32_t mode_on_start = 0xFF, mgr_state = 0;
             if (upper_known) {
-                const auto renderer = *reinterpret_cast<const uintptr_t*>(base + 0x09d239a8ULL);
+                const auto renderer = *reinterpret_cast<const uintptr_t*>(base + kRendererPtrOff);
                 uint8_t mode = 0;
                 uintptr_t mgr = 0;
                 if (renderer && peek(renderer + 0x7d74, &mode, 1) && peek(renderer + 0x7678, &mgr, sizeof(mgr))) {
@@ -1503,201 +1500,6 @@ void start_frame_generation_state_log(loader::LoadedImage* main_img) {
     }).detach();
 }
 
-// Mesa's own output into this log, through pipes of ours named as files (/proc/self/fd/N): nothing reaches the disk.
-//  - MESA_LOG_FILE (src/util/log.c: fopen(path, "w"), fflush per message; by default Mesa logs only to logcat, which
-//    nobody reads): Turnip's TU_DEBUG=perf warnings, driver errors. Label "Driver messages".
-//  - MESA_GPU_TRACEFILE with MESA_GPU_TRACES=print (src/util/perf/u_trace.c), only with TU_DEBUG=perf: Turnip's GPU
-//    tracepoints, among them end_render_pass with the reason a pass was forced to sysmem / GMEM and why LRZ was
-//    disabled (tu_cmd_buffer.cc trace_end_render_pass). They cost a GPU timestamp each. Label "GPU trace".
-// A reader thread per pipe groups the lines by kind (digit runs and 0x numbers blanked: one kind per message site and
-// argument set) because they repeat for every draw or pass; each new kind is logged once with its first full text
-// (up to 300 kinds), and every 10 s a summary lists the 12 kinds seen most often in that window.
-void start_mesa_capture(const char* label, const char* file_var) {
-    int fds[2];
-    if (::pipe2(fds, O_CLOEXEC) != 0) {
-        CYP_LOGW(kTag, "%s capture off: pipe2 failed (errno %d)", label, errno);
-        return;
-    }
-#ifdef F_SETPIPE_SZ
-    ::fcntl(fds[1], F_SETPIPE_SZ, 1 << 20);  // room for bursts (a full pipe makes the driver wait for the reader)
-#endif
-    char path[64];
-    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fds[1]);
-    ::setenv(file_var, path, 1);
-    CYP_LOGI(kTag, "%s capture: %s=%s (Mesa drivers only; summary lines tagged CYP_MESA)", label, file_var, path);
-    const int rfd = fds[0];  // fds[1] stays open: Mesa opens it again through the /proc path
-    std::thread([rfd, label]() {
-        struct Kind {
-            uint64_t total = 0, window = 0;
-            std::string example;
-        };
-        std::unordered_map<std::string, Kind> kinds;
-        constexpr size_t kMaxKinds = 2000, kLogNewKinds = 300;
-        std::string buf;
-        char chunk[8192];
-        uint64_t window_lines = 0, total_lines = 0;
-        auto now_ns = [] {
-            return std::chrono::duration_cast<std::chrono::nanoseconds>(
-                       std::chrono::steady_clock::now().time_since_epoch()).count();
-        };
-        int64_t window_start = now_ns();
-        // GPU trace: render passes summed by kind (start_render_pass + end_render_pass of u_trace's print format,
-        // "<16-digit GPU ns> <delta>: <tracepoint> name=value, ..."). The kind is what decides the pass's cost on the
-        // tiler: size, attachments, loads / stores, GMEM or sysmem and why, LRZ and why not.
-        const bool rp_mode = std::strcmp(label, "GPU trace") == 0;
-        struct PassKind {
-            uint64_t count = 0, draws = 0;
-            int64_t gpu_ns = 0;
-        };
-        std::unordered_map<std::string, PassKind> passes;
-        std::string rp_start_key;
-        int64_t rp_start_ns = -1;
-        uint64_t rp_window_passes = 0;
-        int64_t rp_window_ns = 0, rp_window_gmem_ns = 0;
-        auto field = [](const std::string& s, const char* name) -> std::string {
-            const std::string pat = std::string(name) + "=";
-            size_t b = s.find(pat);
-            if (b == std::string::npos) return {};
-            b += pat.size();
-            size_t e = s.find(',', b);
-            return s.substr(b, e == std::string::npos ? std::string::npos : e - b);
-        };
-        auto line_ns = [](const std::string& s) -> int64_t {
-            size_t i = 0;
-            while (i < s.size() && s[i] == ' ') ++i;
-            int64_t v = 0;
-            size_t d = 0;
-            for (; i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])); ++i, ++d) v = v * 10 + (s[i] - '0');
-            return d >= 10 ? v : -1;
-        };
-        // Returns true when the line was a render pass record (not counted as a message kind).
-        auto take_render_pass = [&](const std::string& line) -> bool {
-            if (line.find(": start_render_pass ") != std::string::npos) {
-                rp_start_ns = line_ns(line);
-                rp_start_key = field(line, "width") + "x" + field(line, "height") + " att=" +
-                               field(line, "attachment_count") + " depth=" + field(line, "hasDepth") +
-                               " clear/load/store B/px=" + field(line, "clearCPP") + "/" + field(line, "loadCPP") + "/" +
-                               field(line, "storeCPP") + " ubwc=" + field(line, "ubwc");
-                return true;
-            }
-            if (line.find(": end_render_pass ") == std::string::npos) return false;
-            const int64_t end_ns = line_ns(line);
-            const bool tiled = field(line, "tiledRender") == "true";
-            std::string reason = field(line, "forceRenderModeReason");
-            std::string lrz_off = field(line, "lrzDisableReason");
-            std::string lrz_w_off = field(line, "lrzWriteDisableReason");
-            const std::string key = (rp_start_key.empty() ? std::string("?") : rp_start_key) + " | " +
-                                    (tiled ? "GMEM" : "sysmem") + (reason.empty() ? "" : " (" + reason + ")") +
-                                    " | LRZ " + field(line, "lrz") +
-                                    (lrz_off.empty() ? "" : ", off: " + lrz_off) +
-                                    (lrz_w_off.empty() ? "" : ", write off: " + lrz_w_off);
-            PassKind& pk = passes.size() < kMaxKinds || passes.count(key) ? passes[key] : passes["(other passes)"];
-            ++pk.count;
-            pk.draws += std::strtoull(field(line, "drawCount").c_str(), nullptr, 10);
-            if (rp_start_ns >= 0 && end_ns > rp_start_ns && end_ns - rp_start_ns < 1'000'000'000LL) {
-                pk.gpu_ns += end_ns - rp_start_ns;
-                rp_window_ns += end_ns - rp_start_ns;
-                if (tiled) rp_window_gmem_ns += end_ns - rp_start_ns;
-            }
-            ++rp_window_passes;
-            rp_start_ns = -1;
-            rp_start_key.clear();
-            return true;
-        };
-        for (;;) {
-            pollfd p{rfd, POLLIN, 0};
-            const int r = ::poll(&p, 1, 1000);
-            if (r < 0 && errno != EINTR) break;
-            if (r > 0) {
-                const ssize_t n = ::read(rfd, chunk, sizeof(chunk));
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) break;
-                buf.append(chunk, static_cast<size_t>(n));
-                size_t pos;
-                while ((pos = buf.find('\n')) != std::string::npos) {
-                    std::string line = buf.substr(0, pos);
-                    buf.erase(0, pos + 1);
-                    if (line.empty()) continue;
-                    ++window_lines;
-                    ++total_lines;
-                    if (rp_mode && take_render_pass(line)) continue;
-                    std::string key;
-                    key.reserve(line.size());
-                    for (size_t i = 0; i < line.size() && key.size() < 200;) {
-                        if (line[i] == '0' && i + 1 < line.size() && (line[i + 1] == 'x' || line[i + 1] == 'X')) {
-                            i += 2;
-                            while (i < line.size() && std::isxdigit(static_cast<unsigned char>(line[i]))) ++i;
-                            key += '#';
-                        } else if (std::isdigit(static_cast<unsigned char>(line[i]))) {
-                            while (i < line.size() && std::isdigit(static_cast<unsigned char>(line[i]))) ++i;
-                            key += '#';
-                        } else {
-                            key += line[i++];
-                        }
-                    }
-                    if (kinds.size() >= kMaxKinds && kinds.find(key) == kinds.end()) key = "(other kinds)";
-                    Kind& k = kinds[key];
-                    if (k.total == 0) {
-                        k.example = line.substr(0, 400);
-                        if (kinds.size() <= kLogNewKinds) {
-                            CYP_LOGI("CYP_MESA", "%s, new kind #%zu: %s", label, kinds.size(), k.example.c_str());
-                        }
-                    }
-                    ++k.total;
-                    ++k.window;
-                }
-                if (buf.size() > 65536) buf.clear();  // a line without an end: drop it
-            }
-            const int64_t t = now_ns();
-            if (t - window_start >= 10'000'000'000LL) {
-                if (rp_window_passes > 0) {
-                    std::vector<std::pair<int64_t, const std::string*>> top;
-                    for (auto& [key, pk] : passes) {
-                        if (pk.count) top.emplace_back(pk.gpu_ns, &key);
-                    }
-                    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                    const double secs = static_cast<double>(t - window_start) / 1e9;
-                    CYP_LOGI("CYP_MESA", "GPU trace %.1fs: %llu render passes, %.1f ms GPU per second in them (%.0f %% "
-                             "of it in GMEM passes); pass kinds by GPU time (count, draws, ms per second):", secs,
-                             static_cast<unsigned long long>(rp_window_passes),
-                             static_cast<double>(rp_window_ns) / 1e6 / secs,
-                             rp_window_ns ? 100.0 * static_cast<double>(rp_window_gmem_ns) /
-                                                static_cast<double>(rp_window_ns)
-                                          : 0.0);
-                    for (size_t i = 0; i < top.size() && i < 15; ++i) {
-                        const PassKind& pk = passes[*top[i].second];
-                        CYP_LOGI("CYP_MESA", "  rp %zu: %llu x, %llu draws, %.2f ms/s | %s", i + 1,
-                                 static_cast<unsigned long long>(pk.count), static_cast<unsigned long long>(pk.draws),
-                                 static_cast<double>(pk.gpu_ns) / 1e6 / secs, top[i].second->c_str());
-                    }
-                    for (auto& [key, pk] : passes) pk = PassKind{};
-                    rp_window_passes = 0;
-                    rp_window_ns = rp_window_gmem_ns = 0;
-                }
-                if (window_lines > 0) {
-                    std::vector<std::pair<uint64_t, const std::string*>> top;
-                    for (auto& [key, k] : kinds) {
-                        if (k.window) top.emplace_back(k.window, &key);
-                    }
-                    std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                    CYP_LOGI("CYP_MESA", "%s %.1fs: %llu lines in %zu kinds (%llu lines, %zu kinds since "
-                             "start); most frequent:", label, static_cast<double>(t - window_start) / 1e9,
-                             static_cast<unsigned long long>(window_lines), top.size(),
-                             static_cast<unsigned long long>(total_lines), kinds.size());
-                    for (size_t i = 0; i < top.size() && i < 12; ++i) {
-                        CYP_LOGI("CYP_MESA", "  %llu x %s", static_cast<unsigned long long>(top[i].first),
-                                 kinds[*top[i].second].example.c_str());
-                    }
-                    for (auto& [key, k] : kinds) k.window = 0;
-                }
-                window_lines = 0;
-                window_start = t;
-            }
-        }
-        CYP_LOGW("CYP_MESA", "%s capture stopped (errno %d)", label, errno);
-    }).detach();
-}
-
 // The static initializers and main() of the game, run on the game's own stack through cyp_call_on_stack.
 struct GameStart {
     loader::DyldRuntime* dyld;
@@ -1753,6 +1555,7 @@ std::string start_logging(const RunnerConfig& cfg) {
 
 struct GamePaths {
     std::string bundle_dir;
+    std::string data_root;
     std::string exe_path;
 };
 
@@ -1762,31 +1565,38 @@ GamePaths prepare_process(const RunnerConfig& cfg) {
     GamePaths paths;
     paths.bundle_dir = cfg.app_bundle_dir.empty() ? (cfg.game_root + "/Cyberpunk2077.app") : cfg.app_bundle_dir;
     paths.exe_path = cfg.exe_path.empty() ? (paths.bundle_dir + "/Contents/MacOS/Cyberpunk2077") : cfg.exe_path;
+    {
+        const std::string direct_arch = darwin::remap_darwin_path((cfg.game_root + "/archive").c_str());
+        const std::string appstore_data = paths.bundle_dir + "/Contents/Data";
+        const std::string appstore_arch = darwin::remap_darwin_path((appstore_data + "/archive").c_str());
+        paths.data_root = (::access(direct_arch.c_str(), F_OK) != 0 && ::access(appstore_arch.c_str(), F_OK) == 0)
+                              ? appstore_data
+                              : cfg.game_root;
+    }
     const std::string home_dir = cfg.data_dir + "/home";
     const std::string tmp_dir = cfg.data_dir + "/tmp";
     ensure_dir(cfg.data_dir);
     ensure_dir(home_dir);
     ensure_dir(tmp_dir);
 
-    CYP_LOGI(kTag, "=== CyPort-Android " CYP_BUILD_VERSION " Launching Cyberpunk 2077 ===");
+    CYP_LOGI(kTag, "=== cyport-mali " CYP_BUILD_VERSION " Launching Cyberpunk 2077 ===");
     // Which phone this log comes from (testers run other phones): model, SoC, RAM, Android, cores, CPU features.
     device::log_device_banner();
     CYP_LOGI(kTag, "game_root=%s", cfg.game_root.c_str());
+    CYP_LOGI(kTag, "data_root=%s", paths.data_root.c_str());
     CYP_LOGI(kTag, "exe_path=%s", paths.exe_path.c_str());
     CYP_LOGI(kTag, "data_dir=%s", cfg.data_dir.c_str());
     CYP_LOGI(kTag, "window=%p (%ux%u), alarm=%us, run_loop_max=%ums", static_cast<void*>(cfg.window), cfg.width,
              cfg.height, cfg.alarm_seconds, cfg.run_loop_max_ms);
-    // What archive/ holds as this process lists it (case, counts, names): runs where the game opened only some
-    // archives although the launcher's check found them all (log cyport_20261203_162116).
-    darwin::log_game_archive_tree(cfg.game_root);
+    darwin::log_game_archive_tree(paths.data_root);
 
     setenv("HOME", home_dir.c_str(), 1);
     setenv("TMPDIR", tmp_dir.c_str(), 1);
-    if (::chdir(cfg.game_root.c_str()) != 0) {
-        CYP_LOGW(kTag, "chdir('%s') failed (errno=%d)", cfg.game_root.c_str(), errno);
+    if (::chdir(paths.data_root.c_str()) != 0) {
+        CYP_LOGW(kTag, "chdir('%s') failed (errno=%d)", paths.data_root.c_str(), errno);
     }
 
-    darwin::set_path_mappings(cfg.game_root, cfg.data_dir);
+    darwin::set_path_mappings(paths.data_root, cfg.data_dir);
     frameworks::set_app_paths(paths.bundle_dir, cfg.data_dir);
     frameworks::set_run_loop_max_ms(cfg.run_loop_max_ms);
     // The game has no UserSettings.json resolution of its own here and renders at the size of the screen it sees
@@ -1822,7 +1632,8 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     // ADPF ("ADPF (P1): ... measure").
     darwin::set_runtime_thread_policy(!bit(RunnerConfig::kAbLegacyRuntimeThreads));
     darwin::set_big_core_affinity(bit(RunnerConfig::kExpBigCoreAffinity));
-    darwin::set_staged_yield(bit(RunnerConfig::kExpStagedYield));
+    // Staged sched_yield on by default for Mali / Dimensity 9400+: avoids ~1,000 sched_yield syscalls/s during spin waits.
+    darwin::set_staged_yield(true);
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
     gfx::vk::perf_hint::set_legacy_measure(bit(RunnerConfig::kAbLegacyAdpfMeasure));
     audio::set_legacy_spatial_output(bit(RunnerConfig::kAbLegacySpatialAudio));  // O2
@@ -1883,16 +1694,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.gbuffer_null_vs = m.gbuffer_null_vs;
     mdo.heap_placement = m.heap_placement;
     mdo.heap_aliasing = m.heap_aliasing;
-    // docs/memory-8gb.md: below 10 GiB of game memory (an 8 GB phone on Auto, the 8/6/4 GB settings, the 8 GB phone
-    // simulation) MTLHeap placement + aliasing is on by default: -85..-170 MiB in the world, -343 MiB in the menu
-    // (log 140155). Known risk: one short black flash on a wall in that run, not explained (docs/workarounds.md).
-    if (!m.heap_placement && !m.heap_placement_off && membudget::compute().low_memory_mode) {
-        mdo.heap_placement = true;
-        mdo.heap_aliasing = true;
-        mdo.heap_small_blocks = true;
-        CYP_LOGI(kTag, "Low-memory mode: MTLHeap placement + aliasing on, 16 MiB heap blocks (marker "
-                 "cyport_heap_placement with \"off\" turns it off)");
-    }
+    // Keep GpuAllocator (with whole-block BDA mapping, 64 KiB BDA guard tails, and RetireTicket deferred freeing) for
+    // MTLHeap resources on Mali unless cyport_heap_placement explicitly opts in.
     mdo.texture_pool = m.texture_pool;
     mdo.shader_modules_on_disk = m.shader_modules_on_disk;
     mdo.async_render_pso = m.async_render_pso;
@@ -1915,18 +1718,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
 
     // SPIR-V modules and the VkPipelineCache share one versioned folder
     // (<data_dir>/shader_cache/v<kShaderCacheVersion>/); see metal_shaders.hpp.
-    const std::string cache_dir = gfx::metal::init_shader_disk_cache(
-        cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
+    const std::string cache_dir = gfx::metal::init_shader_disk_cache(cfg.data_dir + "/shader_cache", "system");
     if (!cache_dir.empty()) {
-        // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees it is part of Turnip's pipeline
-        // cache key: a cache filled without the flag would hand back the old binaries and hide its effect.
-        std::string suffix;
-        for (char c : cfg.ir3_shader_debug) {
-            const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-            suffix.push_back(alnum ? c : '-');
-        }
-        mdo.pipeline_cache_path = cache_dir + (suffix.empty() ? "/vk_pipeline_cache.bin"
-                                                              : "/vk_pipeline_cache_ir3-" + suffix + ".bin");
+        mdo.pipeline_cache_path = cache_dir + "/vk_pipeline_cache.bin";
     }
     // Version independent (init_shader_disk_cache only prunes v<N> folders): survives translator bumps.
     mdo.pso_library_dir = cfg.data_dir + "/shader_cache/pso_library";
@@ -1934,91 +1728,11 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     gfx::metal::set_debug_options(mdo);
 }
 
-// The Vulkan driver and what it reads when it loads: GPU turbo, Mesa's log capture, TU_DEBUG (sysmem on Turnip),
-// GPU traces, TU_AUTOTUNE_ALGO, IR3_SHADER_DEBUG. Before the driver library is loaded.
-gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m) {
-    // KEEP AWAKE of a killed earlier run is still in force unless this run wants it again.
-    if (cfg.gpu_turbo != gfx::vk::kGpuTurboKeepAwake) gfx::vk::reset_stale_gpu_power();
-    if (cfg.gpu_turbo != gfx::vk::kGpuTurboOff) gfx::vk::set_gpu_turbo(cfg.gpu_turbo);
-    gfx::vk::VkDriverConfig vk_driver;
-    vk_driver.driver_dir = cfg.vk_driver_dir;
-    vk_driver.driver_lib = cfg.vk_driver_lib;
-    // Before the driver library is loaded (Mesa reads these on its first message / first traced command buffer).
-    ::setenv("MESA_LOG", "file", 1);  // file only: not into logcat as well
-    start_mesa_capture("Driver messages", "MESA_LOG_FILE");
-    bool tu_perf = false;  // the flag "perf" itself ("perfc" / "perfcraw" are counters)
-    bool tu_mode = false;  // "gmem" / "sysmem": the user picked how Turnip renders passes
-    for (size_t b = 0; b <= cfg.tu_debug.size();) {
-        size_t e = cfg.tu_debug.find_first_of(",: ", b);
-        if (e == std::string::npos) e = cfg.tu_debug.size();
-        tu_perf = tu_perf || cfg.tu_debug.compare(b, e - b, "perf") == 0;
-        tu_mode = tu_mode || cfg.tu_debug.compare(b, e - b, "gmem") == 0 ||
-                  cfg.tu_debug.compare(b, e - b, "sysmem") == 0;
-        b = e + 1;
-    }
-    // Turnip draws a render pass either straight into memory (sysmem) or tile by tile in on-chip memory (GMEM), chosen
-    // per pass. On Mesa_Turnip_v27.0.0-20261123-A8xx some GMEM passes (depth-only clear + store, e.g. 1024x1024 D16)
-    // leave wrong content for single frames: distant buildings, the banner and palms at the Dogtown border go dark /
-    // dotted as if in shadow, more often at higher frame rates; Qualcomm's driver is clean. TU_DEBUG=sysmem alone
-    // removes it (user, 2026-11-27); none of our passes does anything GMEM-only (no vertex-shader side effects, no
-    // layered rendering, full render area; docs/workarounds.md). sysmem costs no frame time here: render passes were
-    // ~3 ms faster with it (docs/optimization-audit-2.md, 0.1.142). So a Turnip run gets "sysmem" unless TU_DEBUG already
-    // names gmem / sysmem or the marker file cyport_turnip_gmem (next to the game folder) gives the choice back to
-    // Turnip, e.g. to retest a newer driver. The driver is recognised by its folder / library name like the launcher
-    // does (DriverStore.isMesa); TU_DEBUG is ignored by other drivers anyway.
-    std::string tu_debug = cfg.tu_debug;
-    {
-        std::string drv = cfg.vk_driver_dir + "/" + cfg.vk_driver_lib;
-        for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        const bool turnip = !cfg.vk_driver_lib.empty() &&
-                            (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
-        if (turnip && !tu_mode) {
-            if (m.turnip_gmem || (cfg.ab_flags & RunnerConfig::kExpTurnipAuto) != 0) {
-                CYP_LOGW(kTag, "Turnip picks GMEM or sysmem per render pass itself (%s; single-frame dark objects in "
-                         "GMEM on v27 A8xx, docs/workarounds.md)",
-                         m.turnip_gmem ? "marker cyport_turnip_gmem" : "launcher A/B switch");
-            } else {
-                tu_debug += tu_debug.empty() ? "sysmem" : ",sysmem";
-                CYP_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): its GMEM path leaves single-frame "
-                         "dark objects on v27 A8xx; the marker cyport_turnip_gmem turns this off");
-            }
-        }
-    }
-    if (tu_perf) {
-        ::setenv("MESA_GPU_TRACES", "print", 1);
-        // Only the render pass tracepoints (u_trace toggle of tu_tracepoints.py, env TU_GPU_TRACEPOINT): with all of
-        // them on, log 154338 got 24 000 records a second (every draw IB, copy, clear, dispatch), which loaded the CPU
-        // enough to halve the frame rate. Mesa parses the value with parse_enable_string (util/u_debug.c) on top of
-        // the defaults: a plain name only ADDS a tracepoint, so 0.1.173's "render_pass" still traced everything (log
-        // 184010: 48 000 lines a second). "-all" clears the defaults first.
-        ::setenv("TU_GPU_TRACEPOINT", "-all,render_pass", 1);
-        start_mesa_capture("GPU trace", "MESA_GPU_TRACEFILE");
-    }
+void configure_driver(const MarkerSettings& m) {
     if (!m.vk_validation.empty()) {
         ::setenv("CYPORT_VK_VALIDATION", m.vk_validation.c_str(), 1);  // read by VkContext::create_instance
     }
-    if (!tu_debug.empty()) {
-        ::setenv("TU_DEBUG", tu_debug.c_str(), 1);
-        CYP_LOGI(kTag, "TU_DEBUG=%s (read only by Mesa Turnip drivers)", tu_debug.c_str());
-    }
-    if (!cfg.tu_autotune_algo.empty()) {
-        // Read once by tu_autotune::get_env_config() when the first device is created; unknown values make
-        // Turnip warn and keep its default.
-        ::setenv("TU_AUTOTUNE_ALGO", cfg.tu_autotune_algo.c_str(), 1);
-        CYP_LOGI(kTag, "TU_AUTOTUNE_ALGO=%s (read only by Mesa Turnip drivers)", cfg.tu_autotune_algo.c_str());
-    }
-    if (!cfg.ir3_shader_debug.empty()) {
-        // Read once when the ir3 compiler is created (first device); unknown flag names are ignored by Mesa.
-        // "nopreamble" keeps uniform loads / guards in the shader body instead of the once-per-draw preamble
-        // (test of the per-draw cost of the G-buffer, docs/performance.md 0.1.90). Check "pic=" in the driver stats.
-        ::setenv("IR3_SHADER_DEBUG", cfg.ir3_shader_debug.c_str(), 1);
-        CYP_LOGI(kTag, "IR3_SHADER_DEBUG=%s (read only by Mesa Turnip drivers; own vk_pipeline_cache_ir3-*.bin)",
-                 cfg.ir3_shader_debug.c_str());
-    }
-    CYP_LOGI(kTag, "Vulkan driver: %s", vk_driver.driver_lib.empty()
-                                            ? "system"
-                                            : (vk_driver.driver_dir + "/" + vk_driver.driver_lib).c_str());
-    return vk_driver;
+    CYP_LOGI(kTag, "Vulkan driver: system (Arm Mali)");
 }
 
 // Frame generation: values first (the present path reads them), then the library (LSFG's shader translation starts
@@ -2033,17 +1747,14 @@ void configure_frame_generation(const RunnerConfig& cfg) {
 }
 
 // Creates the Vulkan device and the swapchain on the window.
-bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk::VkDriverConfig& vk_driver,
-                 gfx::vk::VkContext& vk_ctx) {
+bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, gfx::vk::VkContext& vk_ctx) {
     // Ray tracing: requested from every driver (0.1.199, user's decision): no self-test, no driver exclusions. The
     // device gets ray query wherever the driver exposes the extensions and features (VkContext::init logs "Ray query:
     // ... enabled="), and whether the game traces is its own graphics setting, left to the player. Known risk: Turnip
     // v27.0.0-20261123-A8xx hangs in its sort when the game builds large structures (measured 2026-11-25,
     // docs/workarounds.md item 23).
-    const bool ray_query_requested = !cfg.pso_warmup_only;
-    if (ray_query_requested) {
-        CYP_LOGI(kTag, "Ray tracing: requested from the driver unconditionally (no self-test); the game's setting decides");
-    }
+    const bool ray_query_requested = false;
+    CYP_LOGI(kTag, "Ray tracing: disabled on Mali build");
     // Two or three presents per game frame, each image held until the display took it.
     if (gfx::framegen::armed()) vk_ctx.set_extra_swapchain_images(2);
     vk_ctx.set_ray_query_requested(ray_query_requested);
@@ -2054,7 +1765,7 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
     vk_ctx.set_robust_image_off((cfg.ab_flags & RunnerConfig::kExpNoRobustImage) != 0);
-    if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
+    if (!vk_ctx.init(cfg.window, cfg.width, cfg.height)) {
         CYP_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
     }
@@ -2268,16 +1979,25 @@ bool run_game(loader::LoadedImage* main_img, const std::string& exe_path, const 
 int run_cp2077(const RunnerConfig& cfg) {
     const std::string log_dir = start_logging(cfg);
     const GamePaths paths = prepare_process(cfg);
-    prepare_fsr3_upscaler_option(cfg);
+    prepare_fsr3_upscaler_option(cfg, paths.data_root);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
     apply_marker_switches(markers);
     // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes
     // itself from it (configure_metal's low-memory defaults, the memory budget); the balloon comes after Vulkan.
     if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {
         darwin_set_reported_memory(kSim8GbPhoneBytes);
+    } else if (darwin_reported_memory_override() == 0) {
+        // On Mali (no native textureCompressionBC), GPU-decoded BCn textures expand ~4x in RAM (+1.25 GiB) and Android
+        // reserves ~3.5 GiB of physical RAM. On <= 14 GB phones in Auto mode, report 8 GiB to the game so its Mac
+        // low-memory budget (< 10 GiB: 5 s streaming cache, Low mip floor, Surfel GI off) prevents 2.9 GB zram swap
+        // thrashing while keeping full physical RAM available without a simulation balloon.
+        const uint64_t dev_ram = device::info().ram_bytes;
+        if (dev_ram > 0 && dev_ram <= (14ULL << 30)) {
+            darwin_set_reported_memory(8ULL << 30);
+        }
     }
     configure_metal(cfg, markers);
-    const gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
+    configure_driver(markers);
     configure_frame_generation(cfg);
 
     // The game's world: the Vulkan context the Metal runtime draws with, the loaded images, their stubs and the
@@ -2294,7 +2014,7 @@ int run_cp2077(const RunnerConfig& cfg) {
     };
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
-    if (!init_vulkan(cfg, markers, vk_driver, vk_ctx)) return 1;
+    if (!init_vulkan(cfg, markers, vk_ctx)) return 1;
 
     TrampolinePool& trampolines = world->trampolines;
     loader::SymbolResolver& resolver = world->resolver;
@@ -2314,8 +2034,8 @@ int run_cp2077(const RunnerConfig& cfg) {
     if (!markers.no_shader_pretranslate) {
         // After the warm-up (which needs the cores) and in parallel with the game's start: every shader of the game's
         // two shader caches goes into the SPIR-V cache, once per cache variant.
-        gfx::metal::start_shader_pretranslation({cfg.game_root + "/engine/staticshadermetal_final.cache",
-                                                 cfg.game_root + "/engine/shadermetal_final.cache"});
+        gfx::metal::start_shader_pretranslation({paths.data_root + "/engine/staticshadermetal_final.cache",
+                                                 paths.data_root + "/engine/shadermetal_final.cache"});
     }
 
     if (cfg.ab_flags & RunnerConfig::kExpRam8Gb) simulate_8gb_phone(vk_ctx);
@@ -2334,7 +2054,6 @@ int run_cp2077(const RunnerConfig& cfg) {
     // Deliberately never freed: see GameWorld above. The launcher ends the process right after this returns.
     (void)world.release();
     gfx::metal::shutdown_flush();  // pipeline cache + log
-    gfx::vk::restore_gpu_power();
     std::fflush(stdout);
     std::fflush(stderr);
     return ret;

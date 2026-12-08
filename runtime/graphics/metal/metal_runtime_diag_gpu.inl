@@ -23,7 +23,11 @@ std::atomic<bool> g_legacy_private_mapped{false};
 std::mutex g_trace_mtx;
 std::unordered_map<const void*, std::string> g_cb_trace;  // legacy_record_paths only (otherwise CypMTLCommandBuffer::trace)
 std::atomic<bool> g_cb_trace_used{false};  // g_cb_trace got an entry in this run (queue_command_buffer drops stale ones)
-std::array<std::string, 8> g_recent_submits;
+struct RecentSubmit {
+    uint64_t submit_seq = 0;
+    std::string text;
+};
+std::array<RecentSubmit, 64> g_recent_submits;
 uint64_t g_recent_submit_seq = 0;
 
 void trace_append(std::string& t, const std::string& item) {
@@ -169,8 +173,10 @@ void trace_submit(CypMTLCommandBuffer* cb, uint64_t frame) {
     std::string t = it != g_cb_trace.end() ? std::move(it->second) : std::string();
     if (it != g_cb_trace.end()) g_cb_trace.erase(it);
     if (!own.empty()) t = t.empty() ? std::move(own) : t + " " + own;  // a mode switch while it was recorded
-    g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] =
-        "#" + std::to_string(g_recent_submit_seq) + " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t);
+    g_recent_submits[g_recent_submit_seq % g_recent_submits.size()] = {
+        cb ? cb->submit_seq : 0,
+        "cb#" + std::to_string(cb ? cb->submit_seq : 0) + " sub#" + std::to_string(g_recent_submit_seq) +
+            " frame=" + std::to_string(frame) + ": " + (t.empty() ? "(no shaders)" : t)};
     SubmittedBreadcrumbs& sb = g_submit_bc[g_recent_submit_seq % g_submit_bc.size()];
     sb.submit_no = g_recent_submit_seq;
     sb.frame = frame;
@@ -1073,9 +1079,23 @@ void dump_recent_submits() {
     const size_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
     CYP_LOGE("CYP_MTL", "Last %zu submitted command buffers before the failure (oldest first):", n);
     for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq; ++i) {
-        const std::string& s = g_recent_submits[i % g_recent_submits.size()];
+        const std::string& s = g_recent_submits[i % g_recent_submits.size()].text;
         for (size_t off = 0; off < s.size(); off += 1800) {
             CYP_LOGE("CYP_MTL", "  %s%s", off ? "... " : "", s.substr(off, 1800).c_str());
+        }
+    }
+}
+
+void log_slow_submit_trace(uint64_t submit_seq) {
+    std::lock_guard lock(g_trace_mtx);
+    const uint64_t lo = submit_seq >= 2 ? submit_seq - 2 : 0;
+    const size_t n = std::min<uint64_t>(g_recent_submit_seq, g_recent_submits.size());
+    for (uint64_t i = g_recent_submit_seq - n; i < g_recent_submit_seq; ++i) {
+        const RecentSubmit& rs = g_recent_submits[i % g_recent_submits.size()];
+        if (rs.submit_seq >= lo && rs.submit_seq <= submit_seq) {
+            for (size_t off = 0; off < rs.text.size(); off += 1800) {
+                CYP_LOGW("CYP_MTL", "Slow/fault suspect %s%s", off ? "... " : "", rs.text.substr(off, 1800).c_str());
+            }
         }
     }
 }

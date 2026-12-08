@@ -103,6 +103,9 @@ bool ubo_cbuffers();
 // Must be set before the first shader is translated.
 void set_clip_distance_emulated(bool on);
 bool clip_distance_emulated();
+// Native subgroup/wave size (16 on Mali, 32, or 64 on Adreno/Turnip). 16 and 32 use single-cluster lowering.
+void set_subgroup_native_size(uint32_t size);
+uint32_t subgroup_native_size();
 // The kUboSet bindings a module declares (bit b = binding b).
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words);
 
@@ -246,7 +249,16 @@ bool translate_air_to_spirv(
 //        instructions; Qualcomm: -1 % / -5.7 %).
 //      * S14: a merge construct whose body ends in one Switch, or is one loop left to the merge, is lowered without
 //        the single-iteration loop around it, like the plain if/else join since v35 (PlanItem::sel).
-constexpr uint32_t kShaderCacheVersion = 46;
+// v47: Arm Mali-G925 optimizations & MMU fault elimination:
+//      * 64-bit BDA pointer guard tightened to [8 GiB, 1 TiB) ((hi - 2u) < 254u, 2 ALU ops instead of 5), blocking
+//        non-pointer 32-bit floats/ints (0x3f800000) and 4 GiB Mach-O / {0,1} values (0x100000000) on Mali.
+//      * Speculative Adreno ir3-preamble cross-block constant hoisting disabled on Mali, preventing speculative
+//        out-of-bounds BDA reads and cutting live general register pressure across multi-block shaders.
+// v48: Arm Mali-G925 non-FSR dynamic offset & BDA fault fixes:
+//      * Tighten BDA range to Android ARM64 39-bit user VA [8 GiB, 512 GiB); guard ClearBuffer/CopyBuffer & TexBuf writes.
+//      * Sign-extend <64-bit GEP dynamic indices in generic lower_gep (fixes ptr[-1] jumping +4 GiB to 0x60497c6900),
+//        exclude trunc/32-bit-wrapping ops from is_nonneg, and clamp root-relative dynamic word offsets to [-256M, +256M).
+constexpr uint32_t kShaderCacheVersion = 48;
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of
@@ -267,7 +279,7 @@ constexpr uint32_t kPcInlineBufs = 8;
 // v18 retries fs:321008e15d34 and vs:8ff2864ab299 now that cs:aa95aea3ad5d initializes prefixSum2[0] and uses SMax.
 // v19 retries cs:53f4e96f7f11 with clamped local array OpAccessChain indices and split heavy-dispatch submissions.
 // v20 retries cs:53f4e96f7f11 (depth-compare sampling fixed) and cs:a5598497d616 (barriers out of the loop).
-constexpr uint32_t kGpuFaultCarryFromVersion = 20;
+constexpr uint32_t kGpuFaultCarryFromVersion = 48;
 // Retry without a cache version bump: deny-list lines are stamped "e<epoch>" when recorded, and lines older than
 // this epoch (unstamped lines count as epoch 0) are dropped at load, so their shaders run for real once more.
 // Epoch 1 (0.1.25): retries cs:9e8b, blamed in 0.1.24 when real depth buffers arrived (light-list counter

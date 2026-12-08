@@ -37,7 +37,17 @@ namespace cyport::gfx::metal::air {
 // Since v37 the pass also orders every uniform constant-load chain of the entry block (hoisted or not, also in
 // single-block shaders) by load level at the top of the entry block; see the comment above kLevelBudgetWords.
 void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
-    if (translator_env_switches() & 1u) return;  // CYP_NO_CONST_HOIST (a disk cache variant of its own)
+    // Pure Arm Mali-G925 build: speculative cross-block constant hoisting was designed for Adreno Turnip's
+    // nir_opt_preamble (ir3 constant file). On Mali Valhall/5th-gen there is no ir3 preamble for 64-bit BDA loads,
+    // so hoisted values stay live in per-thread general registers from the top of the shader AND speculatively
+    // dereference inactive union/optional constant pointers (e.g. 0x3f800000, 0x100000000, or offsets past small
+    // MTLBuffers), triggering Mali MMU translation faults. Constant [[buffer(0..7)]] slots are promoted natively
+    // within basic blocks via push-descriptor UBOs (ubo_cbuffers).
+    static const bool s_force_hoist = [] {
+        const char* e = std::getenv("CYP_CONST_HOIST");
+        return e && e[0] == '1';
+    }();
+    if (!s_force_hoist || (translator_env_switches() & 1u)) return;
     // 64 vec4 of constant file. The a7xx FS / CS constant file holds ~448-512 vec4; fs:7249 used 16 vec4 of push
     // constants + preamble and ~31 vec4 of immediates (log 125910), so the preamble takes all of them.
     constexpr uint32_t kHoistBudgetWords = 256;

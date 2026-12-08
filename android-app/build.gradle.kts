@@ -8,11 +8,11 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.cyport.android"
+        applicationId = "com.cyport.mali"
         minSdk = 31
         targetSdk = 35
-        versionCode = 295
-        versionName = "0.1.295-bringup"
+        versionCode = 300
+        versionName = "0.1.300-bringup"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -15,6 +15,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #define VK_USE_PLATFORM_ANDROID_KHR
@@ -320,7 +321,13 @@ const char* format_name(VkFormat fmt) {
         case VK_FORMAT_BC7_SRGB_BLOCK: return "BC7_SRGB";
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return "ASTC_4x4_UNORM";
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return "ASTC_4x4_SRGB";
+        case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK: return "ASTC_4x4_SFLOAT";
+        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK: return "ASTC_6x6_UNORM";
+        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK: return "ASTC_8x8_UNORM";
+        case VK_FORMAT_EAC_R11_UNORM_BLOCK: return "EAC_R11_UNORM";
+        case VK_FORMAT_EAC_R11G11_UNORM_BLOCK: return "EAC_R11G11_UNORM";
         case VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK: return "ETC2_R8G8B8A8_UNORM";
+        case VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK: return "ETC2_R8G8B8A8_SRGB";
         default: return "UNKNOWN";
     }
 }
@@ -373,8 +380,10 @@ void run_gate3_vulkan(ANativeWindow* window, std::ostringstream& os) {
     VkPhysicalDeviceDriverProperties drv_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
     VkPhysicalDeviceVulkan12Properties vk12_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
     VkPhysicalDeviceVulkan13Properties vk13_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
+    VkPhysicalDeviceSubgroupProperties sg_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
     drv_props.pNext = &vk12_props;
     vk12_props.pNext = &vk13_props;
+    vk13_props.pNext = &sg_props;
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     props2.pNext = &drv_props;
     vkGetPhysicalDeviceProperties2(gpu, &props2);
@@ -387,6 +396,16 @@ void run_gate3_vulkan(ANativeWindow* window, std::ostringstream& os) {
     os << "Driver: " << drv_props.driverName << " | " << drv_props.driverInfo
        << " (driverVersion=0x" << std::hex << p.driverVersion << std::dec << ")\n";
 
+    os << "Subgroup:\n"
+       << "  subgroupSize=" << sg_props.subgroupSize
+       << " supportedStages=0x" << std::hex << sg_props.supportedStages
+       << " supportedOperations=0x" << sg_props.supportedOperations << std::dec
+       << " quadAllStages=" << sg_props.quadOperationsInAllStages << "\n"
+       << "  minSubgroupSize=" << vk13_props.minSubgroupSize
+       << " maxSubgroupSize=" << vk13_props.maxSubgroupSize
+       << " maxComputeWorkgroupSubgroups=" << vk13_props.maxComputeWorkgroupSubgroups
+       << " requiredSubgroupSizeStages=0x" << std::hex << vk13_props.requiredSubgroupSizeStages << std::dec << "\n";
+
     os << "Limits:\n"
        << "  maxImageDimension2D=" << p.limits.maxImageDimension2D << "\n"
        << "  maxBoundDescriptorSets=" << p.limits.maxBoundDescriptorSets << "\n"
@@ -394,6 +413,13 @@ void run_gate3_vulkan(ANativeWindow* window, std::ostringstream& os) {
        << "  maxDescriptorSetSampledImages=" << p.limits.maxDescriptorSetSampledImages << "\n"
        << "  maxPushConstantsSize=" << p.limits.maxPushConstantsSize << "\n"
        << "  maxComputeWorkGroupInvocations=" << p.limits.maxComputeWorkGroupInvocations << "\n"
+       << "  maxComputeWorkGroupSize=" << p.limits.maxComputeWorkGroupSize[0] << "x"
+       << p.limits.maxComputeWorkGroupSize[1] << "x" << p.limits.maxComputeWorkGroupSize[2] << "\n"
+       << "  maxClipDistances=" << p.limits.maxClipDistances << "\n"
+       << "  maxVertexOutputComponents=" << p.limits.maxVertexOutputComponents << "\n"
+       << "  maxFragmentInputComponents=" << p.limits.maxFragmentInputComponents << "\n"
+       << "  maxUniformBufferRange=" << p.limits.maxUniformBufferRange << "\n"
+       << "  minUniformBufferOffsetAlignment=" << p.limits.minUniformBufferOffsetAlignment << "\n"
        << "  maxMemoryAllocationCount=" << p.limits.maxMemoryAllocationCount << "\n"
        << "  maxSamplerAnisotropy=" << p.limits.maxSamplerAnisotropy << "\n"
        << "  timestampPeriod(ns)=" << p.limits.timestampPeriod << "\n";
@@ -405,29 +431,147 @@ void run_gate3_vulkan(ANativeWindow* window, std::ostringstream& os) {
         os << "  Heap[" << i << "]: " << (mem_props.memoryHeaps[i].size / (1024 * 1024))
            << " MiB flags=0x" << std::hex << mem_props.memoryHeaps[i].flags << std::dec << "\n";
     }
-
-    VkPhysicalDeviceVulkan12Features vk12_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    VkPhysicalDeviceVulkan13Features vk13_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    vk12_feat.pNext = &vk13_feat;
-    VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    feat2.pNext = &vk12_feat;
-    vkGetPhysicalDeviceFeatures2(gpu, &feat2);
-    os << "Key Features:\n"
-       << "  textureCompressionBC=" << feat2.features.textureCompressionBC << "\n"
-       << "  textureCompressionASTC_LDR=" << feat2.features.textureCompressionASTC_LDR << "\n"
-       << "  multiDrawIndirect=" << feat2.features.multiDrawIndirect << "\n"
-       << "  samplerAnisotropy=" << feat2.features.samplerAnisotropy << "\n"
-       << "  descriptorIndexing=" << vk12_feat.descriptorIndexing << "\n"
-       << "  timelineSemaphore=" << vk12_feat.timelineSemaphore << "\n"
-       << "  bufferDeviceAddress=" << vk12_feat.bufferDeviceAddress << "\n"
-       << "  scalarBlockLayout=" << vk12_feat.scalarBlockLayout << "\n"
-       << "  dynamicRendering=" << vk13_feat.dynamicRendering << "\n"
-       << "  synchronization2=" << vk13_feat.synchronization2 << "\n";
+    os << "Memory Types (" << mem_props.memoryTypeCount << "):\n";
+    for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+        os << "  Type[" << i << "]: heap=" << mem_props.memoryTypes[i].heapIndex
+           << " flags=0x" << std::hex << mem_props.memoryTypes[i].propertyFlags << std::dec << "\n";
+    }
 
     uint32_t ext_count = 0;
     vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, nullptr);
     std::vector<VkExtensionProperties> exts(ext_count);
     vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, exts.data());
+    std::unordered_set<std::string> avail;
+    for (const auto& e : exts) avail.insert(e.extensionName);
+
+    VkPhysicalDeviceVulkan12Features vk12_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features vk13_feat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    vk12_feat.pNext = &vk13_feat;
+    void** feat_tail = &vk13_feat.pNext;
+
+    VkPhysicalDeviceTextureCompressionASTCHDRFeatures astc_hdr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES};
+    if (avail.count(VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME)) {
+        *feat_tail = &astc_hdr_feat;
+        feat_tail = &astc_hdr_feat.pNext;
+    }
+    VkPhysicalDeviceASTCDecodeFeaturesEXT astc_dec_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ASTC_DECODE_FEATURES_EXT};
+    if (avail.count(VK_EXT_ASTC_DECODE_MODE_EXTENSION_NAME)) {
+        *feat_tail = &astc_dec_feat;
+        feat_tail = &astc_dec_feat.pNext;
+    }
+    VkPhysicalDeviceImageCompressionControlFeaturesEXT icc_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_COMPRESSION_CONTROL_FEATURES_EXT};
+    if (avail.count(VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME)) {
+        *feat_tail = &icc_feat;
+        feat_tail = &icc_feat.pNext;
+    }
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    if (avail.count(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME)) {
+        *feat_tail = &gpl_feat;
+        feat_tail = &gpl_feat.pNext;
+    }
+    VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT smi_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT};
+    if (avail.count(VK_EXT_SHADER_MODULE_IDENTIFIER_EXTENSION_NAME)) {
+        *feat_tail = &smi_feat;
+        feat_tail = &smi_feat.pNext;
+    }
+    VkPhysicalDeviceFaultFeaturesEXT fault_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (avail.count(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        *feat_tail = &fault_feat;
+        feat_tail = &fault_feat.pNext;
+    }
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    if (avail.count(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+        *feat_tail = &eds3_feat;
+        feat_tail = &eds3_feat.pNext;
+    }
+    VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT vids_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT};
+    if (avail.count(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME)) {
+        *feat_tail = &vids_feat;
+        feat_tail = &vids_feat.pNext;
+    }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR fsr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    if (avail.count(VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) {
+        *feat_tail = &fsr_feat;
+        feat_tail = &fsr_feat.pNext;
+    }
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    if (avail.count(VK_KHR_RAY_QUERY_EXTENSION_NAME)) {
+        *feat_tail = &rq_feat;
+        feat_tail = &rq_feat.pNext;
+    }
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR as_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    if (avail.count(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME)) {
+        *feat_tail = &as_feat;
+        feat_tail = &as_feat.pNext;
+    }
+
+    VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    feat2.pNext = &vk12_feat;
+    vkGetPhysicalDeviceFeatures2(gpu, &feat2);
+    os << "Key Features:\n"
+       << "  textureCompressionBC=" << feat2.features.textureCompressionBC << "\n"
+       << "  textureCompressionETC2=" << feat2.features.textureCompressionETC2 << "\n"
+       << "  textureCompressionASTC_LDR=" << feat2.features.textureCompressionASTC_LDR << "\n"
+       << "  shaderClipDistance=" << feat2.features.shaderClipDistance << "\n"
+       << "  dualSrcBlend=" << feat2.features.dualSrcBlend << "\n"
+       << "  depthClamp=" << feat2.features.depthClamp << "\n"
+       << "  depthBiasClamp=" << feat2.features.depthBiasClamp << "\n"
+       << "  multiDrawIndirect=" << feat2.features.multiDrawIndirect << "\n"
+       << "  samplerAnisotropy=" << feat2.features.samplerAnisotropy << "\n"
+       << "  shaderInt64=" << feat2.features.shaderInt64 << "\n"
+       << "  shaderInt16=" << feat2.features.shaderInt16 << "\n"
+       << "  shaderStorageImageReadWithoutFormat=" << feat2.features.shaderStorageImageReadWithoutFormat << "\n"
+       << "  shaderStorageImageWriteWithoutFormat=" << feat2.features.shaderStorageImageWriteWithoutFormat << "\n"
+       << "  shaderStorageImageExtendedFormats=" << feat2.features.shaderStorageImageExtendedFormats << "\n"
+       << "  fragmentStoresAndAtomics=" << feat2.features.fragmentStoresAndAtomics << "\n"
+       << "  vertexPipelineStoresAndAtomics=" << feat2.features.vertexPipelineStoresAndAtomics << "\n"
+       << "  imageCubeArray=" << feat2.features.imageCubeArray << "\n"
+       << "  shaderImageGatherExtended=" << feat2.features.shaderImageGatherExtended << "\n"
+       << "  descriptorIndexing=" << vk12_feat.descriptorIndexing << "\n"
+       << "  timelineSemaphore=" << vk12_feat.timelineSemaphore << "\n"
+       << "  bufferDeviceAddress=" << vk12_feat.bufferDeviceAddress << "\n"
+       << "  scalarBlockLayout=" << vk12_feat.scalarBlockLayout << "\n"
+       << "  uniformBufferStandardLayout=" << vk12_feat.uniformBufferStandardLayout << "\n"
+       << "  shaderFloat16=" << vk12_feat.shaderFloat16 << "\n"
+       << "  shaderInt8=" << vk12_feat.shaderInt8 << "\n"
+       << "  vulkanMemoryModel=" << vk12_feat.vulkanMemoryModel << "\n"
+       << "  vulkanMemoryModelDeviceScope=" << vk12_feat.vulkanMemoryModelDeviceScope << "\n"
+       << "  samplerMirrorClampToEdge=" << vk12_feat.samplerMirrorClampToEdge << "\n"
+       << "  dynamicRendering=" << vk13_feat.dynamicRendering << "\n"
+       << "  synchronization2=" << vk13_feat.synchronization2 << "\n"
+       << "  subgroupSizeControl=" << vk13_feat.subgroupSizeControl << "\n"
+       << "  shaderDemoteToHelperInvocation=" << vk13_feat.shaderDemoteToHelperInvocation << "\n"
+       << "  robustImageAccess=" << vk13_feat.robustImageAccess << "\n"
+       << "  pipelineCreationCacheControl=" << vk13_feat.pipelineCreationCacheControl << "\n"
+       << "  textureCompressionASTC_HDR=" << astc_hdr_feat.textureCompressionASTC_HDR << "\n"
+       << "  decodeModeSharedExponent=" << astc_dec_feat.decodeModeSharedExponent << "\n"
+       << "  imageCompressionControl=" << icc_feat.imageCompressionControl << "\n"
+       << "  graphicsPipelineLibrary=" << gpl_feat.graphicsPipelineLibrary << "\n"
+       << "  shaderModuleIdentifier=" << smi_feat.shaderModuleIdentifier << "\n"
+       << "  deviceFault=" << fault_feat.deviceFault << "\n"
+       << "  eds3DepthClampEnable=" << eds3_feat.extendedDynamicState3DepthClampEnable << "\n"
+       << "  vertexInputDynamicState=" << vids_feat.vertexInputDynamicState << "\n"
+       << "  pipelineFragmentShadingRate=" << fsr_feat.pipelineFragmentShadingRate << "\n"
+       << "  attachmentFragmentShadingRate=" << fsr_feat.attachmentFragmentShadingRate << "\n"
+       << "  rayQuery=" << rq_feat.rayQuery << "\n"
+       << "  accelerationStructure=" << as_feat.accelerationStructure << "\n"
+       << "  ext_push_descriptor=" << avail.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) << "\n"
+       << "  ext_load_store_op_none=" << avail.count(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) << "\n"
+       << "  ext_global_priority=" << avail.count(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) << "\n"
+       << "  ext_arm_scheduling_controls=" << avail.count("VK_ARM_scheduling_controls") << "\n"
+       << "  ext_arm_shader_core_properties=" << avail.count("VK_ARM_shader_core_properties") << "\n";
+
     os << "Device Extensions (" << ext_count << "):\n";
     for (const auto& e : exts) {
         os << "  " << e.extensionName << " (v" << e.specVersion << ")\n";
@@ -456,7 +600,13 @@ void run_gate3_vulkan(ANativeWindow* window, std::ostringstream& os) {
         VK_FORMAT_BC7_SRGB_BLOCK,
         VK_FORMAT_ASTC_4x4_UNORM_BLOCK,
         VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+        VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK,
+        VK_FORMAT_ASTC_6x6_UNORM_BLOCK,
+        VK_FORMAT_ASTC_8x8_UNORM_BLOCK,
+        VK_FORMAT_EAC_R11_UNORM_BLOCK,
+        VK_FORMAT_EAC_R11G11_UNORM_BLOCK,
         VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
+        VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK,
     };
     os << "Format Support (optimalTilingFeatures):\n";
     for (VkFormat fmt : check_fmts) {

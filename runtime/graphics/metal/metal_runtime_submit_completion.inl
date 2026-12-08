@@ -522,6 +522,26 @@ void completion_thread_main() {
             }
         }
         const int64_t done_ns = mono_now_ns();
+        const int64_t wait_ms = (done_ns - wait_start) / 1'000'000LL;
+        if (status == 4 && pc.fence != VK_NULL_HANDLE && wait_ms >= 400) {
+            static std::atomic<uint32_t> s_slow_fence_logs{0};
+            const uint32_t slow_idx = s_slow_fence_logs.fetch_add(1, std::memory_order_relaxed);
+            if (slow_idx < 12) {
+                CYP_LOGW(kTag, "GPU: command buffer #%llu waited %lld ms (possible Mali silent fault / MTK queue reset)",
+                         static_cast<unsigned long long>(pc.seq), static_cast<long long>(wait_ms));
+                log_slow_submit_trace(pc.seq);
+                if (g_vk) {
+                    const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
+                    if (slow_idx == 0 && !fault_addrs.empty()) {
+                        std::vector<uint64_t> wild;
+                        for (uint64_t a : fault_addrs) {
+                            if (!describe_fault_address(a) && a >= 0x100000) wild.push_back(a);
+                        }
+                        scan_buffers_for_fault_pointers(std::move(wild));
+                    }
+                }
+            }
+        }
         if (status == 4 && pc.fence != VK_NULL_HANDLE) gpu_timing_collect(pc.seq);
         if (pc.cb) {
             // GPU busy time: from max(submit, previous completion) to this completion.

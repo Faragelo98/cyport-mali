@@ -61,7 +61,7 @@ class GameKeepAliveService : Service() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
             val notification = Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("CyPort-Android")
+                .setContentTitle("cyport-mali")
                 .setContentText(tr("Cyberpunk 2077 is running", "Cyberpunk 2077 запущен"))
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setOngoing(true)

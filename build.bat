@@ -1,5 +1,5 @@
 @echo off
-rem CyPort-Android build for Windows.
+rem cyport-mali build for Windows.
 rem
 rem Everything the build needs is checked first and downloaded when it is missing:
 rem   Python 3.9+      (embeddable Python into .deps\python when none is installed)
@@ -9,12 +9,12 @@ rem   Android SDK      (platform-tools, build-tools 36.0.0, platform android-36,
 rem                     which asks you to accept the Android SDK licence)
 rem See tools\toolchain.py for where each tool is looked for (JAVA_HOME, ANDROID_HOME, KOTLIN_HOME, ...).
 rem
-rem   build.bat                 build work\CyPort-Android.apk
+rem   build.bat                 build work\cyport-mali.apk
 rem   build.bat install         build, install it on the phone connected over USB (USB debugging on) and start it
 rem   build.bat deps            only check / download the toolchain
 rem   build.bat clean           rebuild every native object
-rem   build.bat ludashi         also build work\CyPort-Android-ludashi.apk (same app under the package name of the
-rem                             Ludashi benchmark, label "CyPort LD": some vendor firmwares lift performance limits
+rem   build.bat ludashi         also build work\cyport-mali-ludashi.apk (same app under the package name of the
+rem                             Ludashi benchmark, label "cyport-mali LD": some vendor firmwares lift performance limits
 rem                             for known benchmark packages), install both and start that one
 rem Further arguments go to tools\build_apk.py (e.g. --accept-licenses, --no-download); "nopause" skips the pause.
 setlocal EnableExtensions

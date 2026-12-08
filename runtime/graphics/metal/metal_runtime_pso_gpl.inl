@@ -312,7 +312,6 @@ VkPipeline gpl_link(CypMTLFunction* vs_fn, CypMTLFunction* fs_fn, bool raster, c
                                           s = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
                                           s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
                                           s.pName = "main";
-                                          s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);
                                           by_id = by_id && fn_has_identifier(fs_fn);
                                           if (by_id) {
                                               fn_stage_by_identifier(fs_fn, s, idci);

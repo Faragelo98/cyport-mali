@@ -1,1 +1,1 @@
-rootProject.name = "CyPort-Android"
+rootProject.name = "cyport-mali"

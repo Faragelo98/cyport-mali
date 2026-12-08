@@ -20,22 +20,10 @@ object CyPortJni {
         shaderDebug: Boolean,
         // Only build the recorded PSO library into the pipeline cache; the game is not started.
         psoWarmupOnly: Boolean,
-        // Custom Vulkan driver: directory + HAL file name; empty lib = system driver.
-        vkDriverDir: String,
-        vkDriverLib: String,
-        // Mesa Turnip TU_DEBUG value (comma-separated flags), empty = unset.
-        tuDebug: String,
-        // GPU Turbo mode: LiveSettings.TURBO_OFF / TURBO_MAX_CLOCK / TURBO_KEEP_AWAKE.
-        gpuTurbo: Int,
         // Normal launch: build missing recorded PSOs first (false = start the game at once).
         psoWarmup: Boolean,
-        // GPU profiling, driver shader statistics and ir3 dumps in the log.
+        // GPU profiling and performance diagnostics in the log.
         perfDiagnostics: Boolean,
-
-        // Turnip TU_AUTOTUNE_ALGO (sysmem vs GMEM per render pass), empty = driver default.
-        tuAutotuneAlgo: String,
-        // Mesa ir3 IR3_SHADER_DEBUG flags (e.g. "nopreamble"), empty = unset; non-empty uses its own pipeline cache.
-        ir3ShaderDebug: String,
         // Frame generation: the player's own Lossless.dll for LSFG (copied into the app's data by the launcher), empty
         // = frame generation unavailable in this run. frameGen: 0 = off, 2 = x2, 3 = x3 (changeable in the game).
         lsfgDll: String,
@@ -69,12 +57,9 @@ object CyPortJni {
     const val AB_LEGACY_MODULE_IDS = 0x800     // 0.1.271: no VK_EXT_shader_module_identifier
     const val EXP_BIG_CORE_AFFINITY = 0x1000
     const val EXP_STAGED_YIELD = 0x2000
-    const val EXP_QCOM_UBO_CBUFFERS = 0x4000  // 0.1.272-0.1.278 switch; since 0.1.279 the default, bit ignored
-    const val EXP_BC_DECODE = 0x8000  // 0.1.278-0.1.281 test switch; since 0.1.282 the GPU decode runs only when the driver lacks BC (Mali), bit ignored
-    const val EXP_NO_ROBUST_IMAGE = 0x100000  // 0.1.280: robustImageAccess left off (Qualcomm driver fps test)
+    const val EXP_NO_ROBUST_IMAGE = 0x100000  // 0.1.280: robustImageAccess left off
     const val EXP_RAM_8GB = 0x200000  // 0.1.285: behave like an 8 GB phone (GPU memory balloon + 8 GB budgets)
-    const val EXP_ARGS_RING_DELAY = 0x400000  // 0.1.294: args ring chunks idle 16 presents (Adreno 830 A/B)
-    const val EXP_TURNIP_AUTO = 0x800000  // 0.1.295: Turnip chooses GMEM / sysmem itself (no forced TU_DEBUG=sysmem)
+    const val EXP_ARGS_RING_DELAY = 0x400000  // 0.1.294: args ring chunks idle 16 presents
     const val EXP_CPU_COUNT_SHIFT = 16// 4 bits: CPU count told to the game, 0 = the system's
     const val EXP_CPU_COUNT_MASK = 0xF shl EXP_CPU_COUNT_SHIFT
 
@@ -136,20 +121,10 @@ object CyPortJni {
     // --- In-game settings panel: changed while the game runs ---
 
 
-    // Implementation of the game's MetalFX temporal upscaler: LiveSettings.MTLFX_OURS / MTLFX_SGSR2. Before or while
-    // the game runs; the switch restarts the upscaler's history.
-    @JvmStatic
-    external fun nativeSetMtlfxUpscaler(impl: Int)
-
-    // out (6 ints): [0] 1 = the game used the MetalFX temporal upscaler in the last 2 s, [1] implementation that ran
-    // (0 ours, 1 SGSR 2), [2..5] its frame w, h -> output w, h.
+    // out (6 ints): [0] 1 = the game used the MetalFX temporal upscaler in the last 2 s, [1] 0 (TAAU + RCAS),
+    // [2..5] its frame w, h -> output w, h.
     @JvmStatic
     external fun nativeGetMtlfxState(out: IntArray)
-
-    // Adreno GPU Turbo (KGSL): LiveSettings.TURBO_OFF / TURBO_MAX_CLOCK / TURBO_KEEP_AWAKE; false = the kernel refused
-    // (what is in effect then: the log's CYP_TURBO lines).
-    @JvmStatic
-    external fun nativeSetGpuTurbo(mode: Int): Boolean
 
     // Memory the game is told the machine has, MiB; 0 = the device's real RAM. Before nativeRunGame.
     @JvmStatic

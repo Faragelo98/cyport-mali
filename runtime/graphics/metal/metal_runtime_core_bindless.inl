@@ -259,7 +259,8 @@ bool ensure_bindless_infra() {
         const bool clustered = (sgp.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) != 0;
         const uint32_t forced = g_force_shader_quirks.load(std::memory_order_relaxed);
         set_subgroup_clustered_supported(clustered && !(forced & 1u));
-        set_subgroup_inactive_source_unsafe(!g_vk->is_mesa_turnip() || (forced & 8u) != 0);
+        set_subgroup_inactive_source_unsafe(true);
+        set_subgroup_native_size(g_vk->translated_subgroup_size());
         if (forced != 0) {
             CYP_LOGW(kTag, "SHADER QUIRKS forced (cyport_shader_quirks, mask %u): %s%s%s -- shaders are translated as "
                      "for Qualcomm's driver (own cache variant, the first start translates them again); diagnostic, "
@@ -277,13 +278,13 @@ bool ensure_bindless_infra() {
         // The size translated shaders run at: the device's subgroupSize, or 64 where the pipelines pin it (Adreno
         // 6xx / 7xx report 128; vk_context.cpp "Wave size" line).
         const uint32_t wave = g_vk->translated_subgroup_size();
-        if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages ||
-            wave != vk::VkContext::kTranslatorWave) {
-            // The translation models a 64-lane wave as two 32-lane SIMD-groups and uses these operations in
-            // fragment and compute shaders; nothing replaces them yet.
-            CYP_LOGE(kTag, "Subgroups: the translator needs size 64 (shaders run %u), operations 0x%x and stages "
+        const bool wave_ok = (wave == 16u || wave == 32u || wave == 64u);
+        if ((sgp.supportedOperations & kUsed) != kUsed || (sgp.supportedStages & kStages) != kStages || !wave_ok) {
+            CYP_LOGE(kTag, "Subgroups: the translator needs size 16/32/64 (shaders run %u), operations 0x%x and stages "
                      "0x%x; shaders with SIMD-group operations may be miscompiled or rejected on this driver", wave,
                      kUsed, kStages);
+        } else if (wave <= 32u) {
+            CYP_LOGI(kTag, "Subgroups: native %u-lane single-cluster lowering active", wave);
         }
     }
 
@@ -343,8 +344,10 @@ bool ensure_bindless_infra() {
     // bits of null_bda only, so null_bda must be kNullBufAlign-aligned: the buffer is over-allocated by one alignment
     // unit and null_bda points at the first aligned address inside it.
     constexpr VkDeviceSize kNullBufAlign = 1024 * 1024;
-    if (g_vk->create_buffer(kNullBufBytes + kNullBufAlign, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+    if (g_vk->create_buffer(kNullBufBytes + kNullBufAlign,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                                VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, g_null_buf) &&
         g_null_buf.mapped && g_null_buf.device_address) {
         std::memset(g_null_buf.mapped, 0, kNullBufBytes + kNullBufAlign);

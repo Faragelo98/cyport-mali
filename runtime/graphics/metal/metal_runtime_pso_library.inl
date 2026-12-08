@@ -166,14 +166,17 @@ void drop_fn_sources(CypMTLFunction* fn) {
         std::vector<uint32_t>().swap(fn->spirv);
         g_stat_fn_spv_dropped.fetch_add(1, std::memory_order_relaxed);
         // The function is not published yet (make_function_object): nothing else can be using the module.
-        if (fn->spv_cache_exact && g_debug_opts.shader_modules_on_disk && g_vk && g_vk->device() != VK_NULL_HANDLE) {
-            if (g_vk->supports_module_identifiers()) {
-                VkShaderModuleIdentifierEXT id{VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT};
-                g_vk->get_module_identifier()(g_vk->device(), fn->module, &id);
-                if (id.identifierSize > 0 && id.identifierSize <= sizeof(fn->module_id)) {
-                    std::memcpy(fn->module_id, id.identifier, id.identifierSize);
-                    fn->module_id_size = static_cast<uint8_t>(id.identifierSize);
-                }
+        // Only drop VkShaderModule when the driver supports VK_EXT_shader_module_identifier: without it (Arm Mali,
+        // which also lacks VK_EXT_graphics_pipeline_library), dropping fn->module forced 5,700+ disk reads and
+        // vkCreateShaderModule calls during gameplay (~407 ms/frame in CreateGraphicsPipelines). Dropping fn->spirv and
+        // fn->meta.bitcode already saves ~134 MiB of CPU heap.
+        if (fn->spv_cache_exact && g_debug_opts.shader_modules_on_disk && g_vk && g_vk->device() != VK_NULL_HANDLE &&
+            g_vk->supports_module_identifiers()) {
+            VkShaderModuleIdentifierEXT id{VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT};
+            g_vk->get_module_identifier()(g_vk->device(), fn->module, &id);
+            if (id.identifierSize > 0 && id.identifierSize <= sizeof(fn->module_id)) {
+                std::memcpy(fn->module_id, id.identifier, id.identifierSize);
+                fn->module_id_size = static_cast<uint8_t>(id.identifierSize);
             }
             vkDestroyShaderModule(g_vk->device(), fn->module, nullptr);
             fn->module = VK_NULL_HANDLE;
@@ -567,7 +570,6 @@ VkPipeline compile_graphics_pipeline_for_rp(
             s.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             s.module = fs_game;
             s.pName = "main";
-            s.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_FRAGMENT_BIT);  // 64-lane waves (Adreno 6xx / 7xx)
             if (fs_by_id) fn_stage_by_identifier(fs_fn, s, fs_idci);
             if (null_fs) {
                 const std::vector<uint32_t> words = build_null_fs_spirv(null_vs_used ? nullptr : fs_fn, sig);
@@ -850,9 +852,6 @@ const ComputeLimits& compute_limits() {
         vkGetPhysicalDeviceProperties2(g_vk->physical_device(), &pp2);
         for (int i = 0; i < 3; ++i) l.max_size[i] = pp2.properties.limits.maxComputeWorkGroupSize[i];
         l.max_invocations = pp2.properties.limits.maxComputeWorkGroupInvocations;
-        // With the wave pinned to 64 a workgroup holds at most maxComputeWorkgroupSubgroups waves (Turnip on
-        // Adreno 6xx / 7xx reports invocations for 128-lane waves).
-        if (const uint32_t w64 = g_vk->wave64_max_invocations()) l.max_invocations = std::min(l.max_invocations, w64);
         for (int i = 0; i < 3; ++i) {
             l.max_size[i] = std::min(l.max_size[i], l.max_invocations);
             if (pp2.properties.limits.maxComputeWorkGroupCount[i]) l.max_groups[i] = pp2.properties.limits.maxComputeWorkGroupCount[i];
@@ -890,9 +889,6 @@ VkPipeline create_compute_pipeline(CypMTLFunction* fn, uint32_t x, uint32_t y, u
     if (!by_id && cpci.stage.module == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // logged by fn_module_for_compile
     cpci.stage.pName = "main";
     cpci.stage.pSpecializationInfo = &spec;
-    // 64-lane waves on GPUs that could run 128 (Adreno 6xx / 7xx; vk_context.hpp kTranslatorWave). compute_variant
-    // keeps the workgroup within maxComputeWorkgroupSubgroups * 64.
-    cpci.stage.pNext = g_vk->wave64_stage_pnext(VK_SHADER_STAGE_COMPUTE_BIT);
     const void* const stage_pnext = cpci.stage.pNext;
     if (by_id) fn_stage_by_identifier(fn, cpci.stage, idci);
     // A kernel translated with its linked ray tracing functions reads the set of top-level structures.

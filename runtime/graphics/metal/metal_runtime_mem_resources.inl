@@ -504,7 +504,7 @@ std::string device_name_text(bool rt) {
     for (const char* bad : {"M1", "M2"}) {
         for (size_t p = gpu.find(bad); p != std::string::npos; p = gpu.find(bad, p + 2)) gpu.insert(p + 1, "-");
     }
-    return std::string(rt ? "Apple M3" : "Apple M2") + " (CyPort-Android " + gpu + ")";
+    return std::string(rt ? "Apple M3" : "Apple M2") + " (cyport-mali " + gpu + ")";
 }
 
 void* dev_name(CypMTLDevice*, objc::SEL) {
@@ -545,7 +545,6 @@ const MtlDeviceLimits& mtl_device_limits() {
         if (vl.maxComputeSharedMemorySize) l.tg_mem = std::min<uint64_t>(l.tg_mem, vl.maxComputeSharedMemorySize);
         uint64_t inv = std::min<uint64_t>(1024, vl.maxComputeWorkGroupInvocations ? vl.maxComputeWorkGroupInvocations
                                                                                   : 1024);
-        if (const uint32_t w64 = g_vk->wave64_max_invocations()) inv = std::min<uint64_t>(inv, w64);
         l.threads_tg.width = std::min<uint64_t>(inv, vl.maxComputeWorkGroupSize[0]);
         l.threads_tg.height = std::min<uint64_t>(inv, vl.maxComputeWorkGroupSize[1]);
         l.threads_tg.depth = std::min<uint64_t>(std::min<uint64_t>(64, inv), vl.maxComputeWorkGroupSize[2]);

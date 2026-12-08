@@ -902,7 +902,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             // Planned with address 0 for the checks; the staging address is filled in below.
             const uint64_t out_bytes = bcn::plan(bk, 0, bytes_per_row, is3d ? bytes_per_image : 0, region.size.width,
                                                  region.size.height, dn, job, in_bytes);
-            const VkPipeline pipe = out_bytes ? bcn::pipeline() : VK_NULL_HANDLE;
+            const VkPipeline pipe = out_bytes ? bcn::pipeline(bk.mode) : VK_NULL_HANDLE;
             if (pipe == VK_NULL_HANDLE) return;  // logged
             const uint64_t out_off = (in_bytes + 255) & ~uint64_t(255);
             vk::VkAllocatedBuffer staging{};
@@ -1674,7 +1674,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 }
                 return;
             }
-            const VkPipeline pipe = bcn::pipeline();
+            const VkPipeline pipe = bcn::pipeline(bk.mode);
             // Private, not zeroed (the shader writes every byte). zero_from != 0 keeps a host mapping (new_mtl_buffer);
             // on the phones this path is for (Mali) that memory type is device-local as well.
             CypMTLBuffer* dec = pipe != VK_NULL_HANDLE ? new_mtl_buffer(dst->device, out_bytes, 0x20, out_bytes)

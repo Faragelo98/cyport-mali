@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Builds the signed CyPort-Android APK (Kotlin launcher + JNI + C++20 runtime).
+"""Builds the signed cyport-mali APK (Kotlin launcher + JNI + C++20 runtime).
 
 The toolchain (JDK, Android SDK / NDK, Kotlin compiler) is found or downloaded by tools/toolchain.py; nothing else
 is needed besides Python 3.9+. Every build gets a new versionCode and versionName (0.1.<versionCode>-bringup),
@@ -26,9 +26,9 @@ import toolchain  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 APP_DIR = ROOT / "android-app"
 WORK = ROOT / "work" / "apk_build"
-OUT_APK = ROOT / "work" / "CyPort-Android.apk"
+OUT_APK = ROOT / "work" / "cyport-mali.apk"
 # The same build under a benchmark app's package name (--ludashi), installable next to the main one.
-OUT_APK_LUDASHI = ROOT / "work" / "CyPort-Android-ludashi.apk"
+OUT_APK_LUDASHI = ROOT / "work" / "cyport-mali-ludashi.apk"
 # Object files and dependency lists survive between builds (WORK is wiped every time): only translation units whose
 # source, headers or flags changed are compiled again.
 OBJ_CACHE = ROOT / "work" / "obj_cache"
@@ -42,7 +42,9 @@ TARGET = "--target=aarch64-linux-android34"
 # helper (__aarch64_ldadd8_acq_rel, __aarch64_cas8_acq ...) that checks for LSE at run time. The game binary itself needs
 # ARMv8.5, so every phone that can run it has LSE (v8.1) and RCpc (LDAPR): with them the compiler puts ldadd / cas /
 # swp / ldapr inline. Covers C, C++ and the inline / top-level asm (same integrated assembler; it only accepts more).
-ARCH_FLAGS = ["-march=armv8.2-a+lse+rcpc"]
+# ARMv8.5-A + FP16 + DotProd baseline for Dimensity 9400+ (ARMv9.2 Cortex-X925/X4/A720) and the ARMv8.5 game binary:
+# enables LSE atomics, ARMv8.3+ LDAPUR immediate acquire loads, FRINT*, FCVTZS, FP16, and DotProd inline.
+ARCH_FLAGS = ["-march=armv8.5-a+fp16+dotprod"]
 CMAKE_LISTS = APP_DIR / "CMakeLists.txt"
 RES_DIR = APP_DIR / "src" / "main" / "res"
 # Licence texts shipped inside the APK (assets/licenses/): the APK carries GPL-3.0 code (libcyp_lsfg.so) and
@@ -349,12 +351,12 @@ def install_variants(variants: list[tuple[str, str, str | None, Path]], base_pac
     target = ("ludashi" if "ludashi" in tags else "main") if launch == "auto" else launch
     if target in tags:
         # The activity class keeps its original package under a renamed application id.
-        run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/{base_package}.MainActivity"])
+        run([ADB, "-s", serial, "shell", "am", "start", "-n", f"{tags[target]}/com.cyport.android.MainActivity"])
 
 
 def main() -> int:
     sys.stdout.reconfigure(line_buffering=True)  # keep our lines in order with the tools' own output
-    parser = argparse.ArgumentParser(description="Build the CyPort-Android APK")
+    parser = argparse.ArgumentParser(description="Build the cyport-mali APK")
     parser.add_argument("--deps-only", action="store_true",
                         help="Only check the toolchain and download what is missing; build nothing")
     parser.add_argument("--no-download", action="store_true",
@@ -384,7 +386,7 @@ def main() -> int:
 
     version_code, version_name = next_version()
     # The version is the first line of every build log, and the runtime prints it first in every game log.
-    print(f"== Building CyPort-Android {version_name} (versionCode {version_code}) ==")
+    print(f"== Building cyport-mali {version_name} (versionCode {version_code}) ==")
     configure_toolchain(toolchain.ensure(download_missing=not args.no_download, accept_licenses=args.accept_licenses))
 
     if WORK.exists():
@@ -446,30 +448,7 @@ def main() -> int:
         so_out,
     )
 
-    # 1b. libcyp_vkhook.so: custom Vulkan driver hook (vk_driver_hook.cpp). Linked -z global so that
-    # the private libvulkan copy binds android_load_sphal_library / android_dlopen_ext to it; no libc++.
-    hook_out = WORK / "lib" / "arm64-v8a" / "libcyp_vkhook.so"
-    hook_objs = compile_units(
-        cmake_sources("cyp_vkhook"),
-        common_flags + [
-            "-fno-exceptions",
-            "-fno-rtti",
-            # Only the explicitly visibility("default") hooks are exported into the -z global scope.
-            "-fvisibility=hidden",
-            "-fvisibility-inlines-hidden",
-        ],
-        {},
-        "cyp_vkhook",
-    )
-    link_and_strip(
-        hook_objs,
-        ["-nostdlib++", "-ldl", "-llog", "-Wl,-z,global", "-Wl,--no-undefined"],
-        "libcyp_vkhook.so",
-        version_name,
-        hook_out,
-    )
-
-    # 1c. libcyp_lsfg.so: LSFG frame generation (third-party engine + DXBC translator, see android-app/CMakeLists.txt).
+    # 1b. libcyp_lsfg.so: LSFG frame generation (third-party engine + DXBC translator, see android-app/CMakeLists.txt).
     # A library of its own with its own C++ runtime; libcyport.so opens it with dlopen when the player supplied a
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libcyp_lsfg.so", version_name)
@@ -552,7 +531,7 @@ def main() -> int:
             "-keypass",
             "android",
             "-dname",
-            "CN=CyPort-Android Debug,O=CyPort-Android,C=US",
+            "CN=cyport-mali Debug,O=cyport-mali,C=US",
         ])
 
     OUT_APK.parent.mkdir(parents=True, exist_ok=True)
@@ -560,7 +539,7 @@ def main() -> int:
     # (tag, package, launcher label, output file)
     variants = [("main", base_package, None, OUT_APK)]
     if args.ludashi:
-        variants.append(("ludashi", args.ludashi_package, "CyPort LD", OUT_APK_LUDASHI))
+        variants.append(("ludashi", args.ludashi_package, "cyport-mali LD", OUT_APK_LUDASHI))
     for tag, package, label, out_apk in variants:
         package_apk(tag, package, label, out_apk, base_package, version_code, version_name, native_libs, keystore)
     store_version(version_code, version_name)

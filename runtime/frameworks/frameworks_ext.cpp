@@ -468,7 +468,7 @@ __asm__(
     "  b cyp_curl_easy_getinfo_arg\n"
 );
 #endif
-const char* curl_easy_strerror_shim(int) { return "Offline in CyPort-Android"; }
+const char* curl_easy_strerror_shim(int) { return "Offline in cyport-mali"; }
 void* curl_multi_init_shim() { return reinterpret_cast<void*>(1); }
 int curl_multi_cleanup_shim(void*) { return 0; }
 int curl_multi_add_handle_shim(void*, void*) { return 0; }

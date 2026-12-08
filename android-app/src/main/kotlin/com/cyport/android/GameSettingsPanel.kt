@@ -97,26 +97,13 @@ class GameSettingsPanel(
         parent.addView(ui.label(title, Cyber.CYAN, 11f, top = 4))
     }
 
-    /** The game's own MetalFX upscaler: which implementation runs it (0.1.237). */
+    /** The game's own MetalFX upscaler status (TAAU + RCAS). */
     private fun buildMtlfxUpscaler(parent: LinearLayout) {
         section(parent, tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"))
         mtlfxStatus = ui.body("", Cyber.MUTED, 11f)
         parent.addView(mtlfxStatus)
-        val (seg, _) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
-            live.mtlfxUpscaler = i
-            CyPortJni.nativeSetMtlfxUpscaler(i)
-            live.save(activity)
-            refreshStatus()
-        }
-        parent.addView(seg, ui.full(seg, 8))
-        parent.addView(ui.body(tr("Works when MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's " +
-            "temporal upscaler with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for " +
-            "phone GPUs, no sharpening. Switches at once; the picture settles over a few frames. Compare the " +
-            "\"MetalFX temporal upscale\" rows of the GPU profile in the log.",
-            "Работает, когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер " +
-            "порта с резкостью. SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, " +
-            "без резкости. Переключается сразу; картинка устаканивается за несколько кадров. Сравнить цену — строки " +
-            "«MetalFX temporal upscale» в GPU-профиле лога."), Cyber.DIM, 10.5f))
+        parent.addView(ui.body(tr("Runs when MetalFX is selected in the game's graphics menu (TAAU + RCAS sharpening).",
+            "Работает, когда в графическом меню игры выбран MetalFX (TAAU + RCAS)."), Cyber.DIM, 10.5f))
     }
 
     private fun buildWidescreen(parent: LinearLayout) {
@@ -223,34 +210,6 @@ class GameSettingsPanel(
             "рисует сама. METALFX — как задумано в игре: по векторам движения игры (когда включён апскейлер MetalFX) " +
             "и глубине, без них по камере. КАМЕРА — только по движению камеры (движущиеся объекты стоят на месте). " +
             "LSFG — на кадре без интерфейса (нужен Lossless.dll, выбранный в лаунчере). Меняется сразу."), Cyber.DIM, 10.5f))
-    }
-
-    private fun buildGpu(parent: LinearLayout) {
-        section(parent, "GPU Turbo (Adreno)")
-        lateinit var select: (Int) -> Unit
-        val (seg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Cyber.RED) { i ->
-            if (CyPortJni.nativeSetGpuTurbo(i)) {
-                live.gpuTurbo = i
-                live.save(activity)
-            } else {
-                Toast.makeText(activity, tr("The kernel refused the GPU Turbo request (see the log)", "Ядро отклонило запрос GPU Turbo (см. лог)"), Toast.LENGTH_SHORT).show()
-                // What is in effect after a refusal (gpu_turbo.cpp): a refused AWAKE leaves the previous mode, a refused
-                // MAX CLOCK leaves the GPU without a request.
-                if (i == LiveSettings.TURBO_MAX_CLOCK) {
-                    live.gpuTurbo = LiveSettings.TURBO_OFF
-                    live.save(activity)
-                }
-                select(live.gpuTurbo)
-            }
-        }
-        select = sel
-        parent.addView(seg, ui.full(seg, 8))
-        parent.addView(ui.body(tr("MAX CLOCK: the GPU stays at the highest clock heat and battery still allow while frames " +
-            "are shown; the memory clock keeps adapting. AWAKE: the GPU never powers down and frequency control is off " +
-            "(the old GPU Turbo; slower in some tests). Both add heat. Takes effect at once.",
-            "МАКС. ЧАСТОТА: пока идут кадры, GPU держит самую высокую частоту, какую ещё позволяют нагрев и батарея; " +
-            "частота памяти подстраивается как обычно. НЕ СПАТЬ: GPU не выключается, управление частотой отключено " +
-            "(старый GPU Turbo; в части тестов медленнее). Оба режима греют сильнее. Работает сразу."), Cyber.DIM, 10.5f))
     }
 
     private fun buildLowLatency(parent: LinearLayout) {
@@ -490,20 +449,14 @@ class GameSettingsPanel(
 
     private fun refreshStatus() {
         CyPortJni.nativeGetMtlfxState(mtlfxState)
-        val (mActive, mImpl, mw, mh, mow, moh) = mtlfxState
-        val implName = LiveSettings.MTLFX_LABELS[if (mImpl == LiveSettings.MTLFX_SGSR2) 1 else 0]
-        mtlfxStatus.text = when {
-            mActive == 0 -> tr("Not in use: the game does not upscale with MetalFX right now",
+        val (mActive, _, mw, mh, mow, moh) = mtlfxState
+        mtlfxStatus.text = if (mActive == 0) {
+            tr("Not in use: the game does not upscale with MetalFX right now",
                 "Не используется: игра сейчас не масштабирует через MetalFX")
-            mImpl != live.mtlfxUpscaler -> tr("Now: $implName (SGSR 2 is not possible here, see the log), $mw×$mh → $mow×$moh",
-                "Сейчас: $implName (SGSR 2 здесь невозможен, см. лог), $mw×$mh → $mow×$moh")
-            else -> tr("Now: $implName, $mw×$mh → $mow×$moh", "Сейчас: $implName, $mw×$mh → $mow×$moh")
+        } else {
+            tr("Active: TAAU + RCAS, $mw×$mh → $mow×$moh", "Активно: TAAU + RCAS, $mw×$mh → $mow×$moh")
         }
-        mtlfxStatus.setTextColor(when {
-            mActive == 0 -> Cyber.MUTED
-            mImpl != live.mtlfxUpscaler -> Cyber.YELLOW
-            else -> Cyber.GREEN
-        })
+        mtlfxStatus.setTextColor(if (mActive == 0) Cyber.MUTED else Cyber.GREEN)
         if (frameGenLaunched) {
             val st = CyPortJni.nativeGetFrameGenStatus()
             fgStatus.text = st
@@ -557,7 +510,6 @@ class GameSettingsPanel(
         buildLowLatency(portPage)
         buildFrameGen(portPage)
         buildGameFg(portPage)
-        buildGpu(portPage)
         buildAdpf(portPage)
         buildCpu(portPage)
         buildPad(portPage)

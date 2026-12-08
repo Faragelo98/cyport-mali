@@ -1102,15 +1102,12 @@ bool AirLowering::call_texture_buffer(const AirInst& inst, const std::string& cn
         spv.emit_op(124 /* OpBitcast */, {t_v4f32, ret_carrier, res});
     } else {
         // Sink for out-of-range writes: the null buffer's write sink, above everything a redirected
-        // read (base & (kNullGuardLimit - 1), plus guarded offsets) can reach.
+        // read (base & (kNullGuardLimit - 1), plus guarded offsets) can reach. Also run store_addr on waddr so an
+        // invalid TexBufEntry base address or inactive lane can never bypass the [8 GiB, 512 GiB) BDA guard.
         uint32_t sink = op2(128 /* OpIAdd */, t_u64, null_bda, spv.const_u64(kWriteSinkOffset));
-        uint32_t addr = spv.alloc_id();
-        spv.emit_op(169 /* OpSelect */, {t_u64, addr, inb, waddr, sink});
-        if (thread_inactive != 0) {
-            uint32_t a2 = spv.alloc_id();
-            spv.emit_op(169 /* OpSelect */, {t_u64, a2, thread_inactive, write_sink, addr});
-            addr = a2;
-        }
+        uint32_t raw_addr = spv.alloc_id();
+        spv.emit_op(169 /* OpSelect */, {t_u64, raw_addr, inb, waddr, sink});
+        uint32_t addr = store_addr(raw_addr);
         uint32_t ptr = spv.alloc_id();
         spv.emit_op(120 /* OpConvertUToPtr */, {spv.type_pointer(kSpvStoragePhysicalStorageBuffer, t_u32), ptr, addr});
         uint32_t dv = get_val(data_vi);

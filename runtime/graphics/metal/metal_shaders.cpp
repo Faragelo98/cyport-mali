@@ -712,27 +712,39 @@ std::vector<uint32_t> build_buffer_util_spirv(const std::string& name) {
         tid = spv.alloc_id();
         spv.emit_op(81 /* OpCompositeExtract */, {t_u32, tid, gid, 0});
     }
+    auto valid_bda = [&](uint32_t a) {
+        const uint32_t sh = op2(194 /* OpShiftRightLogical */, t_u64, a, spv.const_u32(32));
+        const uint32_t hi = spv.alloc_id();
+        spv.emit_op(113 /* OpUConvert */, {t_u32, hi, sh});
+        const uint32_t rel = op2(130 /* OpISub */, t_u32, hi, spv.const_u32(2u));
+        return op2(176 /* OpULessThan */, t_bool, rel, spv.const_u32(126u));  // [8 GiB, 512 GiB)
+    };
+    const uint32_t null_pcp = spv.alloc_id();
+    spv.emit_op(65 /* OpAccessChain */, {spv.type_pointer(9, t_u64), null_pcp, var_pc, spv.const_u32(3u)});
+    const uint32_t null_addr = spv.alloc_id();
+    spv.emit_op(61 /* OpLoad */, {t_u64, null_addr, null_pcp});
+    const uint32_t safe_args = spv.alloc_id();
+    spv.emit_op(169 /* OpSelect */, {t_u64, safe_args, valid_bda(args), args, null_addr});
     auto buf_addr = [&](uint32_t idx) {
-        return load_at(t_u64, p_u64, 8, op2(128 /* OpIAdd */, t_u64, args, spv.const_u64(8ull * idx)));
+        return load_at(t_u64, p_u64, 8, op2(128 /* OpIAdd */, t_u64, safe_args, spv.const_u64(8ull * idx)));
     };
     const uint32_t b30 = buf_addr(30), b29 = buf_addr(29);
     uint32_t src = 0, dst = 0, count = 0, value = 0, ok = 0;
-    auto nonzero = [&](uint32_t a) { return op2(171 /* OpINotEqual */, t_bool, a, spv.const_u64(0)); };
     if (is_copy) {
         const uint32_t b28 = buf_addr(28);
         src = b30;
         dst = b29;
-        ok = op2(167 /* OpLogicalAnd */, t_bool, op2(167, t_bool, nonzero(src), nonzero(dst)), nonzero(b28));
-        // Reading the size only when its buffer is bound: select a harmless address otherwise.
+        ok = op2(167 /* OpLogicalAnd */, t_bool, op2(167, t_bool, valid_bda(src), valid_bda(dst)), valid_bda(b28));
+        // Reading the size only when its buffer is valid: select a harmless address otherwise.
         const uint32_t size_addr = spv.alloc_id();
-        spv.emit_op(169 /* OpSelect */, {t_u64, size_addr, nonzero(b28), b28, args});
+        spv.emit_op(169 /* OpSelect */, {t_u64, size_addr, valid_bda(b28), b28, safe_args});
         const uint32_t sz = load_at(t_u32, p_u32, 4, size_addr);
         count = sz;
     } else {
         dst = b30;
-        ok = op2(167, t_bool, nonzero(dst), nonzero(b29));
+        ok = op2(167, t_bool, valid_bda(dst), valid_bda(b29));
         const uint32_t info_addr = spv.alloc_id();
-        spv.emit_op(169 /* OpSelect */, {t_u64, info_addr, nonzero(b29), b29, args});
+        spv.emit_op(169 /* OpSelect */, {t_u64, info_addr, valid_bda(b29), b29, safe_args});
         if (is_vs) {
             // constant uchar* Infos: the binding offset need not be 4-aligned, so read each byte from
             // its containing aligned word.
@@ -753,7 +765,9 @@ std::vector<uint32_t> build_buffer_util_spirv(const std::string& name) {
             value = op2(199, t_u32, w1, spv.const_u32(0xFF));
         }
     }
-    const uint32_t run = op2(167, t_bool, ok, op2(176 /* OpULessThan */, t_bool, tid, count));
+    const uint32_t in_cnt = op2(167, t_bool, op2(176 /* OpULessThan */, t_bool, tid, count),
+                                op2(176 /* OpULessThan */, t_bool, tid, spv.const_u32(0x10000000u)));
+    const uint32_t run = op2(167, t_bool, ok, in_cnt);
     const uint32_t body = spv.alloc_id(), done = spv.alloc_id();
     spv.emit_op(247 /* OpSelectionMerge */, {done, 0});
     spv.emit_op(250 /* OpBranchConditional */, {run, body, done});
@@ -856,6 +870,7 @@ std::atomic<bool> g_u64_bitcast_split{true};
 std::atomic<bool> g_sg_inactive_unsafe{false};
 std::atomic<bool> g_ubo_cbuffers{false};
 std::atomic<bool> g_clip_emulated{false};
+std::atomic<uint32_t> g_subgroup_native_size{64};
 
 // The cache variant suffix of this run ("" for Turnip without developer switches), see disk_cache_file.
 std::string disk_cache_variant_suffix() {
@@ -863,11 +878,13 @@ std::string disk_cache_variant_suffix() {
     // lane that is not running (4 was a withdrawn experiment of 0.1.121), 16 = constant buffers through UBOs (0.1.272,
     // EXP bit), 32 = clip distances emulated (driver without shaderClipDistance). No suffix = none of them (Turnip).
     // "_e<mask>": translator_env_switches() (developer environment switches; none in a normal run).
+    const uint32_t sg_size = g_subgroup_native_size.load(std::memory_order_relaxed);
     const int quirks = (g_subgroup_clustered.load(std::memory_order_relaxed) ? 0 : 1) |
                        (g_u64_bitcast_split.load(std::memory_order_relaxed) ? 0 : 2) |
                        (g_sg_inactive_unsafe.load(std::memory_order_relaxed) ? 8 : 0) |
                        (g_ubo_cbuffers.load(std::memory_order_relaxed) ? 16 : 0) |
-                       (g_clip_emulated.load(std::memory_order_relaxed) ? 32 : 0);
+                       (g_clip_emulated.load(std::memory_order_relaxed) ? 32 : 0) |
+                       (sg_size == 16u ? 64 : (sg_size == 32u ? 128 : 0));
     const uint32_t env = translator_env_switches();
     char suffix[24] = "";
     int n = 0;
@@ -1121,6 +1138,10 @@ bool ubo_cbuffers() { return g_ubo_cbuffers.load(std::memory_order_relaxed); }
 void set_clip_distance_emulated(bool on) { g_clip_emulated.store(on, std::memory_order_relaxed); }
 
 bool clip_distance_emulated() { return g_clip_emulated.load(std::memory_order_relaxed); }
+
+void set_subgroup_native_size(uint32_t size) { g_subgroup_native_size.store(size, std::memory_order_relaxed); }
+
+uint32_t subgroup_native_size() { return g_subgroup_native_size.load(std::memory_order_relaxed); }
 
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words) {
     // OpDecorate <id> DescriptorSet kUboSet, then OpDecorate <id> Binding b of the same id.

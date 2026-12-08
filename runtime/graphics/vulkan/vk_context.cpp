@@ -3,8 +3,6 @@
 #ifdef __ANDROID__
 #include <android/native_window.h>
 #include <unistd.h>
-
-#include "vk_driver_loader.hpp"
 #endif
 
 #include <algorithm>
@@ -22,7 +20,6 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "gpu_allocator.hpp"
-#include "gpu_turbo.hpp"
 
 namespace cyport::gfx::vk {
 namespace {
@@ -62,9 +59,9 @@ VkContext::~VkContext() {
     shutdown();
 }
 
-bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const VkDriverConfig* driver) {
+bool VkContext::create_instance(const std::vector<const char*>& inst_exts) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    app.pApplicationName = "CyPort-Android";
+    app.pApplicationName = "cyport-mali";
     app.apiVersion = VK_API_VERSION_1_3;
 
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -173,38 +170,6 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
         return true;
     };
 
-#ifdef __ANDROID__
-    if (driver && !driver->driver_lib.empty()) {
-        const std::string label = "custom:" + driver->driver_lib;
-        void* loader = open_custom_vulkan_loader(*driver);
-        if (!loader) {
-            CYP_LOGE(kTag, "Custom driver %s/%s not loaded, falling back to the system driver",
-                     driver->driver_dir.c_str(), driver->driver_lib.c_str());
-        } else if (!load_vulkan_global_functions(loader, label.c_str())) {
-            CYP_LOGE(kTag, "Custom loader copy has no usable entry points, falling back to the system driver");
-        } else if (try_create(label.c_str())) {
-            const std::string status = custom_driver_status();
-            CYP_LOGI(kTag, "Custom driver hook status: %s", status.c_str());
-            if (custom_driver_hal_loaded()) {
-                driver_label_ = label;
-                load_vulkan_instance_functions(instance_);
-                install_validation_messenger();
-                return true;
-            }
-            // The loader copy found a HAL, but not through our hook: that is the system driver.
-            CYP_LOGE(kTag, "Instance was created but the custom HAL was not loaded by the hook; "
-                           "dropping it and using the system driver");
-            vkDestroyInstance(instance_, nullptr);
-            instance_ = VK_NULL_HANDLE;
-        } else {
-            CYP_LOGE(kTag, "Custom driver rejected vkCreateInstance (hook status: %s), falling back "
-                           "to the system driver", custom_driver_status().c_str());
-        }
-    }
-#else
-    (void)driver;
-#endif
-
     void* sys = open_system_vulkan_loader();
     if (!load_vulkan_global_functions(sys, "system")) return false;
     if (!try_create("system")) return false;
@@ -214,7 +179,7 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
     return true;
 }
 
-bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, const VkDriverConfig* driver) {
+bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
     if (device_ != VK_NULL_HANDLE) return true;
 
     std::vector<const char*> inst_exts;
@@ -227,7 +192,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         has_headless_ = true;
     }
 
-    if (!create_instance(inst_exts, driver)) return false;
+    if (!create_instance(inst_exts)) return false;
 
     uint32_t gpu_count = 0;
     vkEnumeratePhysicalDevices(instance_, &gpu_count, nullptr);
@@ -273,8 +238,6 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &drv;
         vkGetPhysicalDeviceProperties2(physical_device_, &p2);
-        driver_is_turnip_ = drv.driverID == VK_DRIVER_ID_MESA_TURNIP;
-        driver_is_qualcomm_ = drv.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
         CYP_LOGI(kTag, "Driver [%s]: id=%d name='%s' info='%s' driverVersion=0x%08x conformance=%u.%u.%u.%u",
                  driver_label_.c_str(), static_cast<int>(drv.driverID), drv.driverName, drv.driverInfo,
                  props.driverVersion, drv.conformanceVersion.major, drv.conformanceVersion.minor,
@@ -440,11 +403,6 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
 
     {
-        // Wave width of translated shaders (kTranslatorWave, vk_context.hpp). Adreno 8xx: 64 only (min == max ==
-        // 64), nothing to do. Adreno 6xx / 7xx: 64 or 128; Turnip reports subgroupSize 128 and, without a required
-        // size, compiles fragment / compute shaders for SubgroupSize 128 (Mesa tu_shader_key_subgroup_size: api
-        // wavesize DOUBLE_ONLY), so the two-cluster SIMD-group model reads the wrong lanes (artifacts, garbage per
-        // pixel). VK_EXT_subgroup_size_control (core in 1.3) pins those stages to 64 per pipeline.
         const bool has13 = props.apiVersion >= VK_API_VERSION_1_3;
         VkPhysicalDeviceSubgroupProperties sgp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
         VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
@@ -454,28 +412,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         vkGetPhysicalDeviceProperties2(physical_device_, &sp2);
         const uint32_t min_sg = has13 ? p13.minSubgroupSize : sgp.subgroupSize;
         const uint32_t max_sg = has13 ? p13.maxSubgroupSize : sgp.subgroupSize;
-        constexpr VkShaderStageFlags kNeed = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
-        // SPIR-V 1.5 without ALLOW_VARYING_SUBGROUP_SIZE: SubgroupSize equals the reported subgroupSize, so a
-        // device reporting 64 already gives the translator its 64-lane wave.
-        const bool native64 = sgp.subgroupSize == kTranslatorWave;
-        const bool can_pin = has13 && vk13.subgroupSizeControl && min_sg <= kTranslatorWave &&
-                             kTranslatorWave <= max_sg;
-        if (!native64 && can_pin) wave64_pinned_stages_ = p13.requiredSubgroupSizeStages & kNeed;
-        if ((wave64_pinned_stages_ & VK_SHADER_STAGE_COMPUTE_BIT) && p13.maxComputeWorkgroupSubgroups) {
-            wave64_max_invocations_ = p13.maxComputeWorkgroupSubgroups * kTranslatorWave;
-        }
-        const bool all64 = native64 || (wave64_pinned_stages_ & kNeed) == kNeed;
-        translated_subgroup_size_ = all64 ? kTranslatorWave : sgp.subgroupSize;
-        CYP_LOGI(kTag, "Wave size: subgroupSize %u (min %u, max %u, required-size stages 0x%x, %u subgroups per "
-                 "workgroup) -> translated shaders %s", sgp.subgroupSize, min_sg, max_sg,
-                 has13 ? p13.requiredSubgroupSizeStages : 0u, has13 ? p13.maxComputeWorkgroupSubgroups : 0u,
-                 native64 ? "run 64-lane waves natively"
-                          : (all64 ? "pinned to 64 lanes (fragment + compute)" : "NOT at 64 lanes"));
-        if (!all64) {
-            CYP_LOGE(kTag, "Wave size: fragment / compute shaders run %u-lane waves here (pinned stages 0x%x, "
-                     "subgroupSizeControl %u); SIMD-group operations of translated shaders assume 64 and will read "
-                     "wrong lanes (artifacts)", sgp.subgroupSize, wave64_pinned_stages_,
-                     has13 ? vk13.subgroupSizeControl : 0u);
+        translated_subgroup_size_ = sgp.subgroupSize;
+        const bool wave_supported = sgp.subgroupSize == 16u || sgp.subgroupSize == 32u || sgp.subgroupSize == 64u;
+        CYP_LOGI(kTag, "Wave size: subgroupSize %u (min %u, max %u, %u subgroups per workgroup) -> Mali native %u-lane lowering",
+                 sgp.subgroupSize, min_sg, max_sg, has13 ? p13.maxComputeWorkgroupSubgroups : 0u,
+                 translated_subgroup_size_);
+        if (!wave_supported) {
+            CYP_LOGE(kTag, "Wave size: subgroupSize %u unsupported (requires 16, 32, or 64)", sgp.subgroupSize);
         }
     }
 
@@ -496,7 +439,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // Frame generation (LSFG, graphics/framegen): its shaders are SPIR-V 1.6 with the Vulkan memory model and write
     // storage images of the extended formats; the engine's capability check assumes that what the device offers
     // here is enabled. None of the three changes how other shaders are compiled.
+    enable_feat2.features.robustBufferAccess = feat2.features.robustBufferAccess;
     enable_feat2.features.shaderStorageImageExtendedFormats = feat2.features.shaderStorageImageExtendedFormats;
+    CYP_LOGI(kTag, "Buffer robustness: robustBufferAccess=%u", feat2.features.robustBufferAccess);
     CYP_LOGI(kTag, "Frame generation features: vulkanMemoryModel=%u (deviceScope=%u) storageImageExtendedFormats=%u",
              vk12.vulkanMemoryModel, vk12.vulkanMemoryModelDeviceScope,
              feat2.features.shaderStorageImageExtendedFormats);
@@ -560,7 +505,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     VkPhysicalDeviceVulkan13Features en13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     en13.dynamicRendering = vk13.dynamicRendering;
     en13.synchronization2 = vk13.synchronization2;
-    en13.subgroupSizeControl = wave64_pinned_stages_ ? VK_TRUE : VK_FALSE;  // wave size pin (see above)
+    en13.subgroupSizeControl = VK_FALSE;
     // Out-of-bounds image reads/writes (e.g. a shader writing a full-size grid into a 1x1 fallback
     // descriptor) become well defined instead of faulting the GPU.
     en13.robustImageAccess = robust_image_off_ ? VK_FALSE : vk13.robustImageAccess;
@@ -632,23 +577,35 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              "bufferMarker=%u (per-draw breadcrumbs)",
              fault_ext ? 1u : 0u, fault_ext ? fault_feat.deviceFault : 0u, has_dyn_depth_clamp_ ? 1u : 0u,
              has_exec_props_ ? 1u : 0u, has_buffer_marker_ ? 1u : 0u);
-    // Constant buffers through push-descriptor UBOs (metal_shaders.hpp kUboSet; default since 0.1.279), on Qualcomm's
-    // proprietary driver only. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
+    if (avail_set.count(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME) != 0) {
+        dev_exts.push_back(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+        has_load_store_op_none_ = true;
+    }
+    CYP_LOGI(kTag, "VK_EXT_load_store_op_none (Mali TBDR skip unattached D/S load+writeback): %s",
+             has_load_store_op_none_ ? "ON" : "off");
+    // Constant buffers through push-descriptor UBOs (metal_shaders.hpp kUboSet; default since 0.1.279) on Mali.
     // 64 KiB per binding and an offset alignment the runtime's 256-byte rounding satisfies.
     if (ubo_cbuffers_requested_) {
         const bool pd_ext = avail_set.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) != 0;
+        VkPhysicalDevicePushDescriptorPropertiesKHR pd_props{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        if (pd_ext && vkGetPhysicalDeviceProperties2) {
+            VkPhysicalDeviceProperties2 pdp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            pdp2.pNext = &pd_props;
+            vkGetPhysicalDeviceProperties2(physical_device_, &pdp2);
+        }
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
         const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
                               props.limits.minUniformBufferOffsetAlignment <= 256u;
-        if (driver_is_qualcomm_ && pd_ext && layout_ok && range_ok) {
+        if (pd_ext && pd_props.maxPushDescriptors >= 16u && layout_ok && range_ok) {
             dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
             ubo_cbuffers_ = true;
         }
-        CYP_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u push_descriptor=%u "
+        CYP_LOGI(kTag, "Constant buffers as UBOs (Mali): push_descriptor=%u (max=%u) "
                  "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
                  "minUniformBufferOffsetAlignment=%llu -> %s",
-                 driver_is_qualcomm_ ? 1u : 0u, pd_ext ? 1u : 0u, vk12.uniformBufferStandardLayout,
+                 pd_ext ? 1u : 0u, pd_props.maxPushDescriptors, vk12.uniformBufferStandardLayout,
                  vk12.scalarBlockLayout, props.limits.maxUniformBufferRange,
                  static_cast<unsigned long long>(props.limits.minUniformBufferOffsetAlignment),
                  ubo_cbuffers_ ? "ON" : "off (needs all of them)");
@@ -705,8 +662,18 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              ray_query_requested_ ? 1u : 0u, has_ray_query_ ? 1u : 0u);
     enable_feat2.pNext = &en12;
 
+    const char* prio_ext = avail_set.count(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) != 0
+                               ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+                               : (avail_set.count(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME) != 0
+                                      ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME
+                                      : nullptr);
+    VkDeviceQueueGlobalPriorityCreateInfoKHR qprio_ci{
+        VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, nullptr, VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR};
+    if (prio_ext) dev_exts.push_back(prio_ext);
+
     float q_prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.pNext = prio_ext ? &qprio_ci : nullptr;
     qci.queueFamilyIndex = graphics_qf_;
     qci.queueCount = 1;
     qci.pQueuePriorities = &q_prio;
@@ -718,9 +685,23 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
     dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
 
-    if (vkCreateDevice(physical_device_, &dci, nullptr, &device_) != VK_SUCCESS) {
-        CYP_LOGE(kTag, "vkCreateDevice failed");
+    VkResult dev_res = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+    if (dev_res != VK_SUCCESS && prio_ext) {
+        CYP_LOGW(kTag, "Global queue priority HIGH refused (%s, %d): falling back to default queue priority",
+                 result_name(dev_res), static_cast<int>(dev_res));
+        dev_exts.pop_back();
+        qci.pNext = nullptr;
+        dci.enabledExtensionCount = static_cast<uint32_t>(dev_exts.size());
+        dci.ppEnabledExtensionNames = dev_exts.empty() ? nullptr : dev_exts.data();
+        prio_ext = nullptr;
+        dev_res = vkCreateDevice(physical_device_, &dci, nullptr, &device_);
+    }
+    if (dev_res != VK_SUCCESS) {
+        CYP_LOGE(kTag, "vkCreateDevice failed (%s, %d)", result_name(dev_res), static_cast<int>(dev_res));
         return false;
+    }
+    if (prio_ext) {
+        CYP_LOGI(kTag, "Queue priority: VK_QUEUE_GLOBAL_PRIORITY_HIGH (%s)", prio_ext);
     }
     // First thing after the device exists, before vkGetDeviceQueue and before any other thread can record: the
     // device-level entry points switch from the loader's trampolines to this device's table (R11; vk_dispatch.hpp).
@@ -971,8 +952,15 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     swci.clipped = VK_TRUE;
     swci.oldSwapchain = old_swapchain;
 
-    const VkResult sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+    VkResult sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
     drop_old();  // retired by the call whatever it returned; the new one (if any) owns the window now
+    if (sc_res == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR && replacing) {
+        CYP_LOGW(kTag, "Swapchain: vkCreateSwapchainKHR(oldSwapchain) returned VK_ERROR_NATIVE_WINDOW_IN_USE_KHR; "
+                       "retrying with oldSwapchain = VK_NULL_HANDLE");
+        swci.oldSwapchain = VK_NULL_HANDLE;
+        swapchain_ = VK_NULL_HANDLE;
+        sc_res = vkCreateSwapchainKHR(device_, &swci, nullptr, &swapchain_);
+    }
     if (sc_res != VK_SUCCESS) {
         swapchain_ = VK_NULL_HANDLE;
         CYP_LOGE(kTag, "vkCreateSwapchainKHR failed: %s (%d)%s", result_name(sc_res), static_cast<int>(sc_res),
@@ -1231,7 +1219,6 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
         dt_calls_[ptime.presentID % kDtCalls] = {ptime.presentID, call_ns};
     }
     const VkResult r = vkQueuePresentKHR(graphics_queue_, &pi);  // caller holds queue_mtx_
-    gpu_turbo_note_present();  // GPU Turbo MAX CLOCK holds the clock only while frames are shown
     if (out_result) *out_result = r;
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) log_swapchain_error("present", r);
     if (has_display_timing_ && (ptime.presentID % 8) == 0) collect_display_timing_locked(call_ns);
@@ -1544,8 +1531,13 @@ bool VkContext::create_buffer(
     VkAllocatedBuffer& out_buf,
     const MemoryPlacer* placer) {
     if (size == 0) size = 16;
+    // Dedicated buffers (> 2 MiB, outside GpuAllocator's 16 MiB blocks) get a 64 KiB mapped guard tail in the
+    // underlying VkBuffer / VkDeviceMemory so shader constant/struct reads near the end of a buffer cannot cross into
+    // an unmapped Mali GPU MMU page; out_buf.size stays the exact `size` requested by -[MTLBuffer length].
+    constexpr VkDeviceSize kDedicatedBdaGuardBytes = 64ULL << 10;
+    const bool pad_dedicated = allocator_ && !placer && size > (2ULL << 20);
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bci.size = size;
+    bci.size = pad_dedicated ? (size + kDedicatedBdaGuardBytes) : size;
     bci.usage = usage | (has_bda_ ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0);
     // With ray queries any buffer of the game may be the vertex / index / transform / instance input of an
     // acceleration structure build; Metal has no usage to announce it.
@@ -2089,7 +2081,7 @@ bool VkContext::create_image(
     // images the driver wants alone keep a dedicated allocation.
     if (!placed && allocator_ && mem_type != UINT32_MAX &&
         (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) == 0) {
-        if (prefers_dedicated || requires_dedicated) {
+        if (requires_dedicated) {
             img_dedicated_pref_.fetch_add(1, std::memory_order_relaxed);
         } else {
             GpuAllocator::Allocation a;

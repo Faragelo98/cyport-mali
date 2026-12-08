@@ -42,9 +42,10 @@ Value get(const char* group, const char* name, Type hint);
 
 // Overrides the variable and keeps the override: if the game writes another value later (its own settings being
 // applied), that value becomes the new "game value" and the override is computed from it and written again.
-bool set(const char* group, const char* name, Type hint, Mode mode, float arg);
+// When `pinned` is true (e.g. low-memory budget disabling 151 MiB Surfel GI), preset `reset()` calls leave it intact.
+bool set(const char* group, const char* name, Type hint, Mode mode, float arg, bool pinned = false);
 
-// Ends the override: the game value comes back.
-bool reset(const char* group, const char* name);
+// Ends the override: the game value comes back (unless pinned and `force` is false).
+bool reset(const char* group, const char* name, bool force = false);
 
 }  // namespace cyport::game::cvars

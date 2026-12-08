@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "graphics/metal/metal_shaders.hpp"
+#include "graphics/metal/spirv_relaxed.hpp"
 
 #include "core/logger.hpp"
 
@@ -68,6 +69,13 @@ int main(int argc, char** argv) {
     if (std::getenv("CYP_CORPUS_SG_ACTIVE_SOURCE")) cyport::gfx::metal::set_subgroup_inactive_source_unsafe(true);
     // CYP_CORPUS_CLIP_EMUL=1: clip distances emulated (driver without shaderClipDistance, Mali).
     if (std::getenv("CYP_CORPUS_CLIP_EMUL")) cyport::gfx::metal::set_clip_distance_emulated(true);
+    // CYP_CORPUS_WAVE16=1 / CYP_CORPUS_WAVE32=1: native 16-lane (Mali) or 32-lane subgroup lowering.
+    if (std::getenv("CYP_CORPUS_WAVE16")) cyport::gfx::metal::set_subgroup_native_size(16);
+    else if (std::getenv("CYP_CORPUS_WAVE32")) cyport::gfx::metal::set_subgroup_native_size(32);
+    // CYP_CORPUS_UBO=1: constant [[buffer(0..7)]] as push-descriptor UBOs.
+    if (std::getenv("CYP_CORPUS_UBO")) cyport::gfx::metal::set_ubo_cbuffers(true);
+    // CYP_CORPUS_RELAXED="<filter>": enable RelaxedPrecision FP16 pass (empty string = all FS + CS).
+    if (const char* rx = std::getenv("CYP_CORPUS_RELAXED")) cyport::gfx::metal::set_relaxed_precision(true, rx);
     fs::path in_dir = argv[1];
     fs::path out_dir = argv[2];
     std::string filter = argc > 3 ? argv[3] : "";

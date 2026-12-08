@@ -20,19 +20,47 @@ namespace {
 
 constexpr const char* kTag = "CYP_CVAR";
 
-// Offsets from the image base (vmaddr - 0x100000000) in the game build this runtime targets. attach() compares
-// the constructor's instruction words first: another build gets no offsets at all.
-constexpr uintptr_t kCtorOff = 0x12BE4A4;  // config variable base constructor (stores vtable, name, group, flags)
-constexpr uint32_t kCtorWords[7] = {0xD0032DE8, 0x91066108, 0xA9000808, 0xA901FC1F,
-                                    0xF9000801, 0x3900A003, 0xD65F03C0};
-constexpr uintptr_t kSystemSlotOff = 0x77A6A08;  // GOT slot -> global that holds the config system (0x1012c2468)
-constexpr uintptr_t kVtBool = 0x781CE78;
-constexpr uintptr_t kVtFloat = 0x781CDF8;
-constexpr uintptr_t kVtInt = 0x78278C8;
-// vtable slot 4 ("set from string") of the three types: identifies variables of a derived class by their setter.
-constexpr uintptr_t kSetBool = 0xF9654C;
-constexpr uintptr_t kSetFloat = 0xF9163C;
-constexpr uintptr_t kSetInt = 0x104E490;
+struct BuildOffsets {
+    const char* name;
+    uintptr_t ctor_off;
+    uint32_t ctor_words[7];
+    uintptr_t system_slot_off;
+    uintptr_t vt_bool;
+    uintptr_t vt_float;
+    uintptr_t vt_int;
+    uintptr_t set_bool;
+    uintptr_t set_float;
+    uintptr_t set_int;
+};
+
+constexpr BuildOffsets kBuilds[] = {
+    {
+        "GOG 2.5.0",
+        0x12BE4A4,
+        {0xD0032DE8, 0x91066108, 0xA9000808, 0xA901FC1F, 0xF9000801, 0x3900A003, 0xD65F03C0},
+        0x77A6A08,
+        0x781CE78,
+        0x781CDF8,
+        0x78278C8,
+        0xF9654C,
+        0xF9163C,
+        0x104E490,
+    },
+    {
+        "AppStore 2.5.0",
+        0x407F1B0,
+        {0xF001DDE8, 0x913A4108, 0xA9000808, 0xA901FC1F, 0xF9000801, 0x3900A003, 0xD65F03C0},
+        0x77AAAC0,
+        0x781FE90,
+        0x78287D8,
+        0x7828758,
+        0xF8B09C,
+        0x1031794,
+        0x1031378,
+    },
+};
+
+const BuildOffsets* g_off = nullptr;
 
 constexpr size_t kOffName = 0x08;
 constexpr size_t kOffGroup = 0x10;
@@ -47,6 +75,7 @@ struct Entry {
     uintptr_t var = 0;
     Type type = Type::Unknown;
     bool overridden = false;
+    bool pinned = false;
     Mode mode = Mode::Absolute;
     float arg = 0.0f;
     float applied = 0.0f;  // what the override wrote (after the variable's own range clamp)
@@ -83,8 +112,9 @@ uint32_t fnv1a(uint32_t h, const char* s) {
 
 // The config system object, or 0 while the game has not created it yet.
 uintptr_t config_system() {
+    if (!g_off) return 0;
     uintptr_t global = 0, sys = 0;
-    if (!peek(g_base + kSystemSlotOff, &global, sizeof(global)) || !in_image(global, sizeof(uintptr_t))) return 0;
+    if (!peek(g_base + g_off->system_slot_off, &global, sizeof(global)) || !in_image(global, sizeof(uintptr_t))) return 0;
     if (!peek(global, &sys, sizeof(sys))) return 0;
     return sys;
 }
@@ -137,14 +167,15 @@ uintptr_t find_var(const char* group, const char* name, const char** why) {
 Type detect_type(uintptr_t var, uintptr_t* vtable_off) {
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(var);
     *vtable_off = vt - g_base;
-    if (vt == g_base + kVtBool) return Type::Bool;
-    if (vt == g_base + kVtFloat) return Type::Float;
-    if (vt == g_base + kVtInt) return Type::Int;
+    if (!g_off) return Type::Unknown;
+    if (vt == g_base + g_off->vt_bool) return Type::Bool;
+    if (vt == g_base + g_off->vt_float) return Type::Float;
+    if (vt == g_base + g_off->vt_int) return Type::Int;
     if (!in_image(vt, 0x30)) return Type::Unknown;
     const uintptr_t setter = *reinterpret_cast<const uintptr_t*>(vt + 0x20);
-    if (setter == g_base + kSetBool) return Type::Bool;
-    if (setter == g_base + kSetFloat) return Type::Float;
-    if (setter == g_base + kSetInt) return Type::Int;
+    if (setter == g_base + g_off->set_bool) return Type::Bool;
+    if (setter == g_base + g_off->set_float) return Type::Float;
+    if (setter == g_base + g_off->set_int) return Type::Int;
     return Type::Unknown;
 }
 
@@ -286,7 +317,7 @@ void run_command_line(const char* line) {
     const char* group = path;
     const char* name = slash + 1;
     if (std::strcmp(verb, "reset") == 0) {
-        if (!reset(group, name)) CYP_LOGI(kTag, "Command file: %s/%s has no override to reset", group, name);
+        if (!reset(group, name, /*force=*/true)) CYP_LOGI(kTag, "Command file: %s/%s has no override to reset", group, name);
     } else if (std::strcmp(verb, "get") == 0) {
         const Value v = get(group, name, type_from_letter(n >= 3 ? a : nullptr));
         if (v.found) {
@@ -343,18 +374,21 @@ void attach(uintptr_t image_base, size_t image_span, const char* command_file) {
     g_base = image_base;
     g_span = image_span;
     g_usable = false;
-    if (!in_image(image_base + kCtorOff, sizeof(kCtorWords)) || !in_image(image_base + kSystemSlotOff, 8)) {
-        CYP_LOGW(kTag, "Config variables: the image (%p, span 0x%zx) does not reach the expected offsets; in-game "
+    g_off = nullptr;
+    for (const BuildOffsets& b : kBuilds) {
+        if (in_image(image_base + b.ctor_off, sizeof(b.ctor_words)) &&
+            in_image(image_base + b.system_slot_off, 8) &&
+            std::memcmp(reinterpret_cast<const void*>(image_base + b.ctor_off), b.ctor_words, sizeof(b.ctor_words)) == 0) {
+            g_off = &b;
+            break;
+        }
+    }
+    if (!g_off) {
+        CYP_LOGW(kTag, "Config variables: image (%p, span 0x%zx) did not match GOG or AppStore 2.5.0 ctor; in-game "
                  "graphics presets are off", reinterpret_cast<void*>(image_base), image_span);
         return;
     }
-    if (std::memcmp(reinterpret_cast<const void*>(image_base + kCtorOff), kCtorWords, sizeof(kCtorWords)) != 0) {
-        const auto* w = reinterpret_cast<const uint32_t*>(image_base + kCtorOff);
-        CYP_LOGW(kTag, "Config variables: the constructor at image+0x%llx is %08x %08x %08x ..., not the known game "
-                 "build's; in-game graphics presets are off",
-                 static_cast<unsigned long long>(kCtorOff), w[0], w[1], w[2]);
-        return;
-    }
+    CYP_LOGI(kTag, "Config variables: matched %s offsets (ctor +0x%zx)", g_off->name, g_off->ctor_off);
     g_usable = true;
     CYP_LOGI(kTag, "Config variables: game build recognised (image %p, %zu MiB); the registry is read on demand",
              reinterpret_cast<void*>(image_base), image_span >> 20);
@@ -383,20 +417,21 @@ Value get(const char* group, const char* name, Type hint) {
     return v;
 }
 
-bool set(const char* group, const char* name, Type hint, Mode mode, float arg) {
+bool set(const char* group, const char* name, Type hint, Mode mode, float arg, bool pinned) {
     std::lock_guard lock(g_mtx);
     Entry* e = lookup_locked(group, name, hint);
     if (!e) return false;
     const float cur = read_value(*e);
     if (!e->overridden || cur != e->applied) e->game = cur;  // first override, or the game changed it meanwhile
     e->overridden = true;
+    if (pinned) e->pinned = true;
     e->mode = mode;
     e->arg = arg;
     write_value(*e, target_of(*e));
     e->applied = read_value(*e);
-    CYP_LOGI(kTag, "Config variable %s/%s (%s) = %g (game value %g%s)", group, name, type_name(e->type),
+    CYP_LOGI(kTag, "Config variable %s/%s (%s) = %g (game value %g%s%s)", group, name, type_name(e->type),
              static_cast<double>(e->applied), static_cast<double>(e->game),
-             mode == Mode::Scale ? ", scaled" : "");
+             mode == Mode::Scale ? ", scaled" : "", e->pinned ? ", pinned" : "");
     if (!g_enforcer_started) {
         g_enforcer_started = true;
         std::thread(enforcer_main).detach();
@@ -404,12 +439,18 @@ bool set(const char* group, const char* name, Type hint, Mode mode, float arg) {
     return true;
 }
 
-bool reset(const char* group, const char* name) {
+bool reset(const char* group, const char* name, bool force) {
     std::lock_guard lock(g_mtx);
     if (!g_usable || !group || !name) return false;
     const auto it = g_vars.find(std::string(group) + "/" + name);
     if (it == g_vars.end() || !it->second.overridden) return false;
     Entry& e = it->second;
+    if (e.pinned && !force) {
+        CYP_LOGI(kTag, "Config variable %s/%s kept at pinned low-memory value %g (preset reset ignored)",
+                 group, name, static_cast<double>(e.applied));
+        return false;
+    }
+    e.pinned = false;
     // If the game wrote its own value after our last check, that value stays.
     if (read_value(e) == e.applied) write_value(e, e.game);
     e.overridden = false;

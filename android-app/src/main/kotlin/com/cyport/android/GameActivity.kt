@@ -55,12 +55,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_PSO_WARMUP_ONLY = "pso_warmup_only"
         const val EXTRA_RENDER_WIDTH = "render_width"
         const val EXTRA_RENDER_HEIGHT = "render_height"
-        const val EXTRA_VK_DRIVER_DIR = "vk_driver_dir"
-        const val EXTRA_VK_DRIVER_LIB = "vk_driver_lib"
-        const val EXTRA_TU_DEBUG = "tu_debug"
-        const val EXTRA_TU_AUTOTUNE = "tu_autotune_algo"
-        const val EXTRA_IR3_DEBUG = "ir3_shader_debug"
-        const val EXTRA_GPU_TURBO = "gpu_turbo"
         const val EXTRA_PSO_WARMUP = "pso_warmup"
         const val EXTRA_PERF_DIAG = "perf_diagnostics"
         const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
@@ -86,7 +80,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             Triple("1440p", 2560, 1440),
             Triple("4K", 3840, 2160),
         )
-        const val DEFAULT_RENDER_HEIGHT = 1080
+        const val DEFAULT_RENDER_HEIGHT = 720
 
         fun resolutionForHeight(h: Int): Triple<String, Int, Int> =
             RESOLUTIONS.firstOrNull { it.third == h } ?: RESOLUTIONS.first { it.third == DEFAULT_RENDER_HEIGHT }
@@ -162,7 +156,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var lastLoadWallMs = 0L
     private var lastCpuMs = 0L
     private var lastGpuBusyNs = 0L
-    private var kgslReadable = true
+    private var gedReadable = true
     private var tick = 0
     // Refresh rate last handed to the runtime. Android switches the display's rate on its own while the game runs
     // (log 204159 started at 120 Hz, SurfaceFlinger showed the game at 60 Hz): the HUD loop re-reads it.
@@ -183,20 +177,21 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     private var psoWarmupOnly = false
     private val hudMode: Int get() = if (psoWarmupOnly) LiveSettings.HUD_FULL_LOG else live.hudMode
 
-    /** Adreno GPU load from kgsl sysfs (system-wide); null when SELinux denies the read on this device. */
-    private fun readKgslBusy(): Int? {
-        if (!kgslReadable) return null
+    /** MediaTek/Mali GPU load from GED sysfs where readable; null when SELinux denies it. */
+    private fun readMaliGpuBusy(): Int? {
+        if (!gedReadable) return null
         for (path in arrayOf(
-            "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage",
-            "/sys/class/kgsl/kgsl-3d0/devfreq/gpu_load",
+            "/sys/module/ged/parameters/gpu_loading",
+            "/sys/kernel/ged/hal/gpu_utilization",
         )) {
             try {
-                val v = File(path).readText().trim().removeSuffix("%").trim().toIntOrNull()
-                if (v != null) return v.coerceIn(0, 100)
+                val raw = File(path).readText().trim()
+                val first = raw.split(Regex("[,\\s]+")).firstOrNull()?.removeSuffix("%")?.trim()?.toIntOrNull()
+                if (first != null) return first.coerceIn(0, 100)
             } catch (_: Exception) {
             }
         }
-        kgslReadable = false
+        gedReadable = false
         return null
     }
 
@@ -261,17 +256,14 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             }.map { it.file }
         }
         val cpuFiles = plausible(cpu)
-        val gpuFiles = plausible(gpu).toMutableList()
-        val kgsl = File("/sys/class/kgsl/kgsl-3d0/temp")
-        val kgslC = if (gpuFiles.isEmpty()) readTempC(kgsl) else null
-        if (kgslC != null) gpuFiles.add(kgsl)
+        val gpuFiles = plausible(gpu)
         cpuTempZones = cpuFiles
         gpuTempZones = gpuFiles
         fun names(list: ArrayList<Zone>, kept: List<File>) =
             list.filter { kept.contains(it.file) }.joinToString(", ") { "${it.type} ${fmt(it.c)}" }.ifEmpty { "none" }
         CyPortJni.nativeLogLine(
             "Temperature sensors: CPU = max of ${cpuFiles.size} (${names(cpu, cpuFiles)}) | GPU = max of ${gpuFiles.size} (" +
-                (if (kgslC != null) "kgsl-3d0 ${fmt(kgslC)}" else names(gpu, gpuFiles)) + ")" +
+                names(gpu, gpuFiles) + ")" +
                 (if (left.isNotEmpty()) " | left out: ${left.joinToString(", ")}" else ""),
         )
     }
@@ -443,10 +435,10 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             // GPU load: kgsl sysfs (system-wide) where the device lets apps read it; otherwise how long our own
             // command buffers kept the GPU busy over wall time: GPU timestamps with performance diagnostics on, the
             // submit -> completion spans the runtime always tracks otherwise.
-            val kgsl = readKgslBusy()
+            val maliBusy = readMaliGpuBusy()
             val tsNs = gpuBusyNs - lastGpuBusyNs
             val busyNs = if (perfDiag && tsNs > 0L) tsNs else gpuQueueNs - lastGpuQueueNs
-            val gpuPct = kgsl?.toLong() ?: (busyNs / 10_000L / dtMs).coerceIn(0L, 100L)
+            val gpuPct = maliBusy?.toLong() ?: (busyNs / 10_000L / dtMs).coerceIn(0L, 100L)
             val gpuStr = "$gpuPct%"
             activityManager.getMemoryInfo(memInfo)
             val usedB = memInfo.totalMem - memInfo.availMem
@@ -700,7 +692,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
         }
-        overlayText = makeRow(0xFF00F0FF.toInt(), 12f).apply { text = "FPS: 0.0 | CyPort-Android // CP2077" }
+        overlayText = makeRow(0xFF00F0FF.toInt(), 12f).apply { text = "FPS: 0.0 | cyport-mali // CP2077" }
         overlay.addView(overlayText)
         stubText = makeRow(0xFFFF4A5A.toInt(), 11f).apply { visibility = android.view.View.GONE }
         overlay.addView(stubText)
@@ -993,19 +985,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val width = gameWidth
         val height = gameHeight
 
-        val gameRoot = intent.getStringExtra(EXTRA_GAME_ROOT) ?: "/sdcard/cyport-android/game"
+        val gameRoot = intent.getStringExtra(EXTRA_GAME_ROOT) ?: "/sdcard/cyport-mali/game"
         val dataDir = intent.getStringExtra(EXTRA_DATA_DIR) ?: File(filesDir, "cp2077_data").absolutePath
         val logPath = intent.getStringExtra(EXTRA_LOG_PATH) ?: ""
         val alarmSec = intent.getIntExtra(EXTRA_ALARM_SEC, 15)
         val debugLog = intent.getBooleanExtra(EXTRA_DEBUG_LOG, false)
         val shaderDebug = intent.getBooleanExtra(EXTRA_SHADER_DEBUG, false)
         val psoWarmupOnly = this.psoWarmupOnly
-        val vkDriverDir = intent.getStringExtra(EXTRA_VK_DRIVER_DIR) ?: ""
-        val vkDriverLib = intent.getStringExtra(EXTRA_VK_DRIVER_LIB) ?: ""
-        val tuDebug = intent.getStringExtra(EXTRA_TU_DEBUG) ?: ""
-        val tuAutotune = intent.getStringExtra(EXTRA_TU_AUTOTUNE) ?: ""
-        val ir3Debug = intent.getStringExtra(EXTRA_IR3_DEBUG) ?: ""
-        val gpuTurbo = intent.getIntExtra(EXTRA_GPU_TURBO, LiveSettings.TURBO_OFF)
         val psoWarmup = intent.getBooleanExtra(EXTRA_PSO_WARMUP, true)
         val gpuBreadcrumbs = !psoWarmupOnly && intent.getBooleanExtra(EXTRA_GPU_BREADCRUMBS, false)
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
@@ -1015,7 +1001,6 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         CyPortJni.nativeSetLowLatency(!psoWarmupOnly && live.lowLatency)
         CyPortJni.nativeSetPresentUnlocked(!psoWarmupOnly && live.unlockRefresh)
         CyPortJni.nativeSetGameFg(live.gameFgEngine)
-        CyPortJni.nativeSetMtlfxUpscaler(live.mtlfxUpscaler)
         CyPortJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         CyPortJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
@@ -1040,14 +1025,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 debugLog,
                 shaderDebug,
                 psoWarmupOnly,
-                vkDriverDir,
-                vkDriverLib,
-                tuDebug,
-                gpuTurbo,
                 psoWarmup,
                 perfDiag,
-                tuAutotune,
-                ir3Debug,
                 lsfgDll,
                 live.frameGen,
                 live.fgFlow,

@@ -792,7 +792,12 @@ void apply_runtime_thread_policy(const char* role) {
                      src ? std::strerror(serr) : "", src ? ")" : "", kPolicyLogLimit);
         }
     }
-    if (g_big_affinity.load(std::memory_order_relaxed)) bind_self_to_big(r);  // logs its own line
+    // Always keep latency-critical Vulkan fence completion ("completion" / cyp-mtl-done) and frame pacing ("present" /
+    // cyp-fg-pacer) off the 0.94 GHz little cluster so fence wakeups and presents are not delayed on cpu0-3.
+    if (g_big_affinity.load(std::memory_order_relaxed) || std::strcmp(r, "completion") == 0 ||
+        std::strcmp(r, "present") == 0) {
+        bind_self_to_big(r);  // logs its own line
+    }
 }
 
 void reset_inherited_affinity() {

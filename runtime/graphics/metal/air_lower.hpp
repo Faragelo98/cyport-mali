@@ -391,11 +391,17 @@ private:
     static constexpr uint64_t kWriteSinkOffset = 0xC0000;  // < metal_runtime kNullBufBytes (1 MiB) - 64
     uint32_t thread_inactive{};  // bool id, 0 = every launched thread is real
     uint32_t write_sink{};  // u64 id: null_bda + kWriteSinkOffset
-    // Wild pointers: game data read as a pointer (e.g. 0x492492490000 from fs:7249 / cs:704) faults just like
-    // nil. Valid addresses are [kNullGuardLimit, kWildAddrLimit) (one unsigned compare after the subtract);
-    // anything else reads the null buffer at (addr & (kNullGuardLimit - 1)). The runtime warns if Vulkan
-    // ever hands out a buffer address at or above kWildAddrLimit (metal_runtime kMaxGuardedBda).
-    static constexpr uint64_t kWildAddrLimit = 1ULL << 40;
+    // Wild pointers: game data read as a pointer (e.g. 0x3f800000 = 1.0f, 0x100000000 = {0,1} / Mach-O base, or
+    // 0x492492490000 from fs:7249 / cs:704) faults just like nil. On 64-bit ARM64 Mali, all Vulkan bufferDeviceAddress
+    // allocations live well above 8 GiB (0x5a_0000_0000..0x7f_ffff_ffff), never in [0, 8 GiB) where 32-bit values and
+    // the Cyberpunk2077 Mach-O image (0x1_0000_0000) reside. Valid addresses are [kMinValidAddrHi << 32, kWildAddrLimit),
+    // tested with one 32-bit subtract + unsigned compare on the high word; anything else reads the null buffer at
+    // (addr & (kNullGuardLimit - 1)).
+    static constexpr uint32_t kMinValidAddrHi = 2u;  // 8 GiB (0x2_0000_0000)
+    static constexpr uint64_t kWildAddrLimit = 1ULL << 39;  // 512 GiB (Android ARM64 39-bit user VA limit)
+    // Largest valid dynamic word offset on any single MTLBuffer (256 MiB = 64M words; game peak is 64 MiB).
+    // Out-of-range dynamic indices (e.g. ~0u sentinel or float-as-uint when toggling upscalers) clamp to 0 / sink.
+    static constexpr uint32_t kMaxValidBufWords = 0x04000000u;
     uint32_t t_v2u32{};
     bool split_by_bitcast{};
     uint32_t null_lo{}, null_hi{};
@@ -592,6 +598,7 @@ private:
     void emit_local_gep(const AirInst& gi);
     void refresh_local_ptr(uint32_t vid, int depth);
     uint32_t ensure_u64(uint32_t spv_id, uint32_t air_tid);
+    uint32_t sext_i64(uint32_t spv_id, uint32_t air_tid);
     void resolve_ce(uint32_t vid);
     void lower_gep(const AirInst& inst);
     void lower_load(const AirInst& inst);

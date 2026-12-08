@@ -171,7 +171,7 @@ void* layer_next_drawable(CypCAMetalLayer* l, objc::SEL) {
             std::lock_guard qlock(g_vk->queue_mutex());
             // Not when the surface went away meanwhile: OUT_OF_DATE is then the released swapchain (surface_lost), and
             // a new one would be made on the dead window.
-            if (!g_surface_lost.load(std::memory_order_acquire) && g_vk->swapchain() != VK_NULL_HANDLE) {
+            if (!g_surface_lost.load(std::memory_order_acquire)) {
                 vkDeviceWaitIdle(g_vk->device());
                 purge_swapchain_fb_cache_locked();
                 const bool ok = g_vk->recreate_swapchain();

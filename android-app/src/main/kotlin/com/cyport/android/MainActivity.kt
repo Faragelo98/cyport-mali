@@ -46,7 +46,6 @@ class MainActivity : Activity() {
         private const val REQ_MANAGE_STORAGE = 1001
         private const val REQ_PICK_TREE = 1002
         private const val REQ_EXPORT_LOG = 1003
-        private const val REQ_PICK_DRIVER = 1004
         private const val REQ_PICK_LSFG = 1005
         // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
         private const val KEY_UI_TAB = "ui_tab_v2"
@@ -86,10 +85,6 @@ class MainActivity : Activity() {
     // Persistent state (SharedPreferences: only the launcher writes these)
     private var renderHeight = GameActivity.DEFAULT_RENDER_HEIGHT
     private var alarmSec = 0
-    private var driverId = DriverStore.SYSTEM_ID
-    private val tuFlags = mutableSetOf<String>()
-    private var tuAutotune = ""
-    private var ir3Debug = ""
     private var debugMode = false
     private var debugLog = false
     private var shaderDebug = false
@@ -111,13 +106,6 @@ class MainActivity : Activity() {
     private val navItems = mutableListOf<LinearLayout>()
     private lateinit var playStatusBox: LinearLayout
     private lateinit var resolutionBtn: Button
-    private lateinit var tuAutotuneBtn: Button
-    private lateinit var ir3DebugBtn: Button
-    private lateinit var driversBox: LinearLayout
-    private lateinit var tuDebugValue: TextView
-    private lateinit var tuDebugExtra: EditText
-    private val tuChecks = mutableMapOf<String, android.widget.CheckBox>()
-    private lateinit var turboSelect: (Int) -> Unit
     private lateinit var lsfgStatusText: TextView
     private lateinit var debugBody: LinearLayout
     private lateinit var permStatusText: TextView
@@ -190,7 +178,6 @@ class MainActivity : Activity() {
         // Files may have been copied or removed meanwhile: check the game folder again (the old result shows until then).
         checkGameFiles(force = true)
         refreshStatus()
-        refreshDrivers()
         refreshLsfg()
         loadLatestOrSelectedLog(forceLatest = true)
     }
@@ -209,16 +196,9 @@ class MainActivity : Activity() {
             p.getInt(LogStorage.KEY_RENDER_HEIGHT, GameActivity.DEFAULT_RENDER_HEIGHT),
         ).third
         alarmSec = when (p.getInt(LogStorage.KEY_ALARM_SEC, 0)) { 30 -> 30; 15 -> 15; else -> 0 }
-        driverId = p.getString(LogStorage.KEY_VK_DRIVER, DriverStore.SYSTEM_ID) ?: DriverStore.SYSTEM_ID
-        tuFlags.clear()
-        tuFlags += TuDebugFlags.parse(p.getString(LogStorage.KEY_TU_DEBUG, "") ?: "")
-        tuAutotune = (p.getString(LogStorage.KEY_TU_AUTOTUNE, "") ?: "")
-            .let { v -> if (TuDebugFlags.AUTOTUNE_ALGOS.any { it.name == v }) v else "" }
-        ir3Debug = (p.getString(LogStorage.KEY_IR3_DEBUG, "") ?: "")
-            .let { v -> if (TuDebugFlags.IR3_DEBUG_OPTIONS.any { it.name == v }) v else "" }
         debugLog = p.getBoolean(LogStorage.KEY_DEBUG_LOG, false)
         shaderDebug = p.getBoolean(LogStorage.KEY_SHADER_DEBUG, false)
-        perfDiag = p.getBoolean(LogStorage.KEY_PERF_DIAG, true)
+        perfDiag = p.getBoolean(LogStorage.KEY_PERF_DIAG, false)
         gpuBreadcrumbs = p.getBoolean(LogStorage.KEY_GPU_BREADCRUMBS, false)
         psoWarmup = p.getBoolean(LogStorage.KEY_PSO_WARMUP, true)
         abFlags = p.getInt(LogStorage.KEY_AB_FLAGS, 0).let { f ->
@@ -230,7 +210,7 @@ class MainActivity : Activity() {
         // First start of a build with the debug switch: an installation that already has saved settings keeps
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
         debugMode = if (p.contains(LogStorage.KEY_DEBUG_MODE)) p.getBoolean(LogStorage.KEY_DEBUG_MODE, false)
-        else p.contains(LogStorage.KEY_PERF_DIAG) || p.contains(LogStorage.KEY_TU_DEBUG)
+        else p.contains(LogStorage.KEY_PERF_DIAG)
     }
 
     /** Back to the built-in layout for one scheme of on-screen controls (the editor itself lives in the game). */
@@ -246,7 +226,7 @@ class MainActivity : Activity() {
     }
 
     private fun savePrefs() {
-        if (!::pathEdit.isInitialized || !::tuDebugExtra.isInitialized) return
+        if (!::pathEdit.isInitialized) return
         prefs().edit()
             .putString(LogStorage.KEY_GAME_ROOT, pathEdit.text.toString().trim())
             .remove(LogStorage.KEY_LOG_DIR)
@@ -255,56 +235,13 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_DEBUG_LOG, debugLog)
             .putBoolean(LogStorage.KEY_SHADER_DEBUG, shaderDebug)
             .putInt(LogStorage.KEY_RENDER_HEIGHT, renderHeight)
-            .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .putBoolean(LogStorage.KEY_PERF_DIAG, perfDiag)
             .putBoolean(LogStorage.KEY_GPU_BREADCRUMBS, gpuBreadcrumbs)
             .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
-            .putString(LogStorage.KEY_TU_DEBUG, TuDebugFlags.ALL.map { it.name }.filter { it in tuFlags }.joinToString(","))
-            .putString(LogStorage.KEY_TU_DEBUG_EXTRA, tuDebugExtra.text.toString().trim())
-            .putString(LogStorage.KEY_TU_AUTOTUNE, tuAutotune)
-            .putString(LogStorage.KEY_IR3_DEBUG, ir3Debug)
             .apply()
         live.save(this)
-    }
-
-    private fun tuDebugString(): String = TuDebugFlags.join(tuFlags, tuDebugExtra.text.toString())
-
-    private fun autotuneButtonLabel(): String = "TU_AUTOTUNE_ALGO: ${TuDebugFlags.autotuneLabel(tuAutotune)}"
-
-    private fun chooseAutotuneDialog() {
-        val algos = TuDebugFlags.AUTOTUNE_ALGOS
-        val items = algos.map { (if (it.name.isEmpty()) "default" else it.name) + " — " + it.hint }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("TU_AUTOTUNE_ALGO")
-            .setSingleChoiceItems(items, algos.indexOfFirst { it.name == tuAutotune }) { dlg, which ->
-                tuAutotune = algos[which].name
-                tuAutotuneBtn.text = autotuneButtonLabel()
-                savePrefs()
-                refreshStatus()
-                dlg.dismiss()
-            }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .show()
-    }
-
-    private fun ir3DebugButtonLabel(): String = "IR3_SHADER_DEBUG: ${TuDebugFlags.ir3DebugLabel(ir3Debug)}"
-
-    private fun chooseIr3DebugDialog() {
-        val opts = TuDebugFlags.IR3_DEBUG_OPTIONS
-        val items = opts.map { (if (it.name.isEmpty()) tr("not set", "не задано") else it.name) + " — " + it.hint }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle("IR3_SHADER_DEBUG")
-            .setSingleChoiceItems(items, opts.indexOfFirst { it.name == ir3Debug }) { dlg, which ->
-                ir3Debug = opts[which].name
-                ir3DebugBtn.text = ir3DebugButtonLabel()
-                savePrefs()
-                refreshStatus()
-                dlg.dismiss()
-            }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .show()
     }
 
     // ---------------------------------------------------------------- chrome
@@ -316,7 +253,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
             addView(TextView(this@MainActivity).apply {
-                text = "CYPORT"
+                text = "CYPORT-MALI"
                 setTextColor(Cyber.YELLOW)
                 textSize = 26f
                 typeface = Cyber.SANS_COND
@@ -546,50 +483,15 @@ class MainActivity : Activity() {
         val col = pageColumn()
 
         val drv = ui.panel(Cyber.CYAN)
-        drv.addView(ui.header("01", tr("Vulkan driver", "Драйвер Vulkan"), "ADRENOTOOLS"))
-        driversBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        drv.addView(driversBox)
-        drv.addView(ui.primary(tr("+ Install from .zip", "+ Установить из .zip"), Cyber.CYAN) { pickDriverZip() }, ui.full(View(this), 12))
+        drv.addView(ui.header("01", tr("GPU & Driver", "GPU и драйвер"), "MALI-G925"))
+        drv.addView(ui.stat("GPU", tr("Arm Mali-G925 (System Vulkan Driver)", "Arm Mali-G925 (системный драйвер Vulkan)"), Cyber.CYAN))
         drv.addView(ui.body(
-            tr("adrenotools packages (.zip with meta.json): Mesa Turnip, Qualcomm. If the driver fails to load, " +
-                "the game starts on the system driver and the log says why.",
-                "Пакеты adrenotools (.zip с meta.json): Mesa Turnip, Qualcomm. Если драйвер не загрузится, игра " +
-                "запустится на системном — причина будет в логе."),
+            tr("cyport-mali targets Arm Mali GPUs natively via the system Vulkan 1.3 driver (16-lane subgroups, " +
+                "push-descriptor UBOs, and per-family GPU BCn decoding).",
+                "cyport-mali работает напрямую на Arm Mali через системный драйвер Vulkan 1.3."),
             Cyber.DIM, 11f,
         ))
         col.addView(drv, ui.panelLp())
-
-        val turbo = ui.panel(Cyber.RED)
-        turbo.addView(ui.header("02", "GPU Turbo", "KGSL"))
-        val adreno = File("/dev/kgsl-3d0").exists()
-        val (turboSeg, sel) = ui.segmented(LiveSettings.TURBO_LABELS, live.gpuTurbo, Cyber.RED) { i ->
-            // Not an Adreno phone: there is no KGSL device to ask (the runtime's request would only log a failure).
-            live.gpuTurbo = if (adreno) i else LiveSettings.TURBO_OFF
-            if (!adreno) turboSelect(LiveSettings.TURBO_OFF)
-            savePrefs()
-            refreshStatus()
-        }
-        turboSelect = sel
-        liveSync += { turboSelect(live.gpuTurbo) }
-        turbo.addView(turboSeg, ui.full(turboSeg, 8))
-        turbo.addView(ui.body(
-            tr("Adreno only (KGSL). MAX CLOCK: while the game shows frames the GPU is held at the highest clock that " +
-                "heat and the battery still allow; the memory clock keeps adapting and the request ends by itself " +
-                "when the game stops. AWAKE: the GPU never powers down and its frequency control is switched off (the " +
-                "GPU Turbo of earlier versions). Both add heat, so a hot phone throttles sooner; compare with OFF. " +
-                "Also switchable in the game.",
-                "Только Adreno (KGSL). МАКС. ЧАСТОТА: пока игра показывает кадры, GPU держит самую высокую частоту, " +
-                "какую ещё позволяют нагрев и батарея; частота памяти подстраивается как обычно, запрос снимается " +
-                "сам, когда игра останавливается. НЕ СПАТЬ: GPU не выключается, управление его частотой отключено " +
-                "(GPU Turbo прежних версий). Оба режима греют сильнее, и горячий телефон раньше сбросит частоты; " +
-                "сравнивайте с ВЫКЛ. Переключается и в игре."),
-            Cyber.DIM, 11f,
-        ))
-        if (!adreno) {
-            turbo.addView(ui.body(tr("Not available: this phone's GPU is not an Adreno.",
-                "Недоступно: GPU этого телефона — не Adreno."), Cyber.DIM, 11f))
-        }
-        col.addView(turbo, ui.panelLp())
 
         col.addView(buildFrameGenPanel(), ui.panelLp())
 
@@ -597,7 +499,7 @@ class MainActivity : Activity() {
         // applied while the game runs). The user.ini editor and the Potato preset of earlier builds are gone; a
         // user.ini they left behind is still applied at every start, so it is shown here until it is removed.
         val gfx = ui.panel(Cyber.CYAN)
-        gfx.addView(ui.header("04", tr("Game graphics", "Графика игры"), tr("IN GAME", "В ИГРЕ")))
+        gfx.addView(ui.header("03", tr("Game graphics", "Графика игры"), tr("IN GAME", "В ИГРЕ")))
         gfx.addView(ui.body(
             tr("Shadows, fog, reflections, lighting, anti-aliasing and effects are switched right in the game: " +
                 "gear → GRAPHICS. Each group has presets from OFF to ULTRA; they change on the fly and the choice " +
@@ -605,23 +507,6 @@ class MainActivity : Activity() {
                 "Тени, туман, отражения, освещение, сглаживание и эффекты переключаются прямо в игре: шестерёнка → " +
                 "«ГРАФИКА ИГРЫ». У каждой группы пресеты от ВЫКЛ до УЛЬТРА, меняются на лету, выбор запоминается."),
             Cyber.MUTED, 11.5f,
-        ))
-        // The game's MetalFX upscaler: which implementation runs it (0.1.237); also in the in-game panel.
-        gfx.addView(ui.label(tr("MetalFX upscaler (game)", "Апскейлер MetalFX (игры)"), top = 8))
-        val (mfxSeg, setMfx) = ui.segmented(LiveSettings.MTLFX_LABELS, live.mtlfxUpscaler, Cyber.CYAN) { i ->
-            live.mtlfxUpscaler = i
-            live.save(this)
-        }
-        liveSync += { setMfx(live.mtlfxUpscaler) }
-        gfx.addView(mfxSeg, ui.full(mfxSeg, 8))
-        gfx.addView(ui.body(
-            tr("When MetalFX is the upscaler chosen in the game's graphics menu. OURS: the port's temporal upscaler " +
-                "with sharpening. SGSR 2: Snapdragon Game Super Resolution 2 (Qualcomm), built for phone GPUs, no " +
-                "sharpening. Also switchable in the game.",
-                "Когда в графическом меню игры выбран апскейлер MetalFX. НАШ — временной апскейлер порта с резкостью. " +
-                "SGSR 2 — Snapdragon Game Super Resolution 2 (Qualcomm), сделан для GPU телефонов, без резкости. " +
-                "Переключается и в игре."),
-            Cyber.DIM, 11f,
         ))
         val oldIni = File(dataDir(), "config_overrides/user.ini")
         if (oldIni.exists()) {
@@ -884,161 +769,11 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    // ---- drivers ----
-
-    private fun refreshDrivers() {
-        val drivers = DriverStore.list(this)
-        if (driverId.isNotEmpty() && drivers.none { it.id == driverId }) {
-            driverId = DriverStore.SYSTEM_ID
-            savePrefs()
-        }
-        driversBox.removeAllViews()
-        driversBox.addView(driverRow(null))
-        drivers.forEach { driversBox.addView(driverRow(it)) }
-        refreshStatus()
-    }
-
-    private fun driverRow(d: DriverStore.Driver?): View {
-        val id = d?.id ?: DriverStore.SYSTEM_ID
-        val on = id == driverId
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = CutCornerDrawable(
-                if (on) 0x1AFCEE0A else 0x00000000,
-                if (on) Cyber.YELLOW else Cyber.LINE,
-                dp(1).toFloat(), dp(10).toFloat(),
-            )
-            setPadding(dp(12), dp(10), dp(8), dp(10))
-            setOnClickListener { chooseDriver(d) }
-        }
-        row.addView(TextView(this).apply {
-            text = if (on) "◉" else "○"
-            setTextColor(if (on) Cyber.YELLOW else Cyber.DIM)
-            textSize = 18f
-            setPadding(0, 0, dp(10), 0)
-        })
-        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        texts.addView(TextView(this).apply {
-            text = d?.name ?: tr("System driver", "Системный драйвер")
-            setTextColor(if (on) Cyber.YELLOW else Cyber.TEXT)
-            textSize = 14f
-            typeface = Cyber.SANS_MED
-        })
-        val meta = if (d == null) {
-            "VENDOR HAL · /vendor/lib64/hw"
-        } else {
-            listOf(d.vendor, d.driverVersion, "${d.sizeBytes / (1024 * 1024)} MiB", d.libraryName)
-                .filter { it.isNotBlank() }.joinToString(" · ")
-        }
-        texts.addView(TextView(this).apply {
-            text = meta.uppercase()
-            setTextColor(Cyber.MUTED)
-            textSize = 9.5f
-            typeface = Cyber.MONO
-            setPadding(0, dp(2), 0, 0)
-        })
-        if (d != null && d.description.isNotBlank() && d.description != d.name) {
-            texts.addView(TextView(this).apply {
-                text = d.description
-                setTextColor(Cyber.DIM)
-                textSize = 11f
-                maxLines = 2
-                setPadding(0, dp(3), 0, 0)
-            })
-        }
-        if (d != null && d.minApi > Build.VERSION.SDK_INT) {
-            texts.addView(TextView(this).apply {
-                text = tr("NEEDS ANDROID API ${d.minApi}+", "ТРЕБУЕТ ANDROID API ${d.minApi}+")
-                setTextColor(Cyber.RED)
-                textSize = 9.5f
-                typeface = Cyber.MONO_BOLD
-            })
-        }
-        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        if (d != null) {
-            row.addView(TextView(this).apply {
-                text = "✕"
-                setTextColor(Cyber.RED)
-                textSize = 16f
-                gravity = Gravity.CENTER
-                setPadding(dp(12), dp(6), dp(6), dp(6))
-                setOnClickListener { confirmDeleteDriver(d) }
-            })
-        }
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(4), 0, dp(4))
-            addView(row)
-        }
-    }
-
-    private fun chooseDriver(d: DriverStore.Driver?) {
-        driverId = d?.id ?: DriverStore.SYSTEM_ID
-        savePrefs()
-        refreshDrivers()
-        if (d != null && d.minApi > Build.VERSION.SDK_INT) {
-            Toast.makeText(this, tr("The driver needs API ${d.minApi}+, this device has ${Build.VERSION.SDK_INT}",
-                "Драйвер рассчитан на API ${d.minApi}+, у вас ${Build.VERSION.SDK_INT}"), Toast.LENGTH_LONG).show()
-        }
-    }
-
-    private fun confirmDeleteDriver(d: DriverStore.Driver) {
-        AlertDialog.Builder(this)
-            .setTitle(tr("Delete the driver?", "Удалить драйвер?"))
-            .setMessage(tr("${d.name}\n${d.dir.absolutePath}\n\nThe driver's files will be deleted from the app's storage.",
-                "${d.name}\n${d.dir.absolutePath}\n\nФайлы драйвера будут удалены из памяти приложения."))
-            .setPositiveButton(tr("Delete", "Удалить")) { _, _ ->
-                if (!DriverStore.delete(this, d.id)) Toast.makeText(this, tr("Could not delete", "Не удалось удалить"), Toast.LENGTH_SHORT).show()
-                if (driverId == d.id) driverId = DriverStore.SYSTEM_ID
-                savePrefs()
-                refreshDrivers()
-            }
-            .setNegativeButton(tr("Cancel", "Отмена"), null)
-            .show()
-    }
-
-    private fun pickDriverZip() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = "*/*"
-            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
-        }
-        startActivityForResult(intent, REQ_PICK_DRIVER)
-    }
-
     private fun displayName(uri: Uri): String {
         contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0)?.let { return it }
         }
         return uri.lastPathSegment?.substringAfterLast('/') ?: "file"
-    }
-
-    private fun installDriver(uri: Uri) {
-        val name = displayName(uri)
-        val progress = AlertDialog.Builder(this)
-            .setTitle(tr("Installing the driver", "Установка драйвера"))
-            .setMessage(tr("Unpacking $name…", "Распаковка $name…"))
-            .setCancelable(false)
-            .show()
-        Thread {
-            val result = runCatching { DriverStore.install(this, uri, name) }
-            runOnUiThread {
-                progress.dismiss()
-                result.onSuccess { d ->
-                    driverId = d.id
-                    savePrefs()
-                    refreshDrivers()
-                    Toast.makeText(this, tr("Installed and selected: ${d.name}", "Установлен и выбран: ${d.name}"), Toast.LENGTH_LONG).show()
-                }.onFailure { e ->
-                    AlertDialog.Builder(this)
-                        .setTitle(tr("Could not install", "Не удалось установить"))
-                        .setMessage("$name\n\n${e.message ?: e.javaClass.simpleName}")
-                        .setPositiveButton("OK", null)
-                        .show()
-                }
-            }
-        }.start()
     }
 
     // ---------------------------------------------------------------- page: system
@@ -1297,79 +1032,10 @@ class MainActivity : Activity() {
         }.first)
         debugBody.addView(diag, ui.panelLp())
 
-        val tu = ui.panel(Cyber.YELLOW)
-        tu.addView(ui.header("04", "Turnip / ir3", "MESA"))
-        tu.addView(ui.body(tr("Environment variables of the Mesa Turnip driver. Proprietary Qualcomm drivers ignore them; old " +
-            "Turnip builds skip flags they do not know.",
-            "Переменные окружения драйвера Mesa Turnip. Проприетарные драйверы Qualcomm их игнорируют; " +
-            "старые сборки Turnip незнакомые флаги пропускают."), Cyber.MUTED, 11.5f))
-        tuDebugValue = TextView(this).apply {
-            setTextColor(Cyber.CYAN)
-            textSize = 11.5f
-            typeface = Cyber.MONO_BOLD
-            background = CutCornerDrawable(0xFF0A0B10.toInt(), Cyber.LINE, dp(1).toFloat(), dp(8).toFloat())
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        tu.addView(tuDebugValue, ui.full(View(this), 10))
-        tu.addView(ui.row(
-            ui.ghost(tr("Bannerlator preset", "Пресет Bannerlator"), Cyber.YELLOW) {
-                tuFlags.clear()
-                tuFlags += TuDebugFlags.BANNERLATOR_PRESET
-                tuChecks.forEach { (name, cb) -> cb.isChecked = name in tuFlags }
-                refreshTuDebug()
-                savePrefs()
-            },
-            ui.ghost(tr("Reset", "Сбросить"), Cyber.RED) {
-                tuFlags.clear()
-                tuChecks.values.forEach { it.isChecked = false }
-                tuDebugExtra.setText("")
-                refreshTuDebug()
-                savePrefs()
-            },
-        ))
-        tu.addView(ui.body(tr("Bannerlator preset = noconform,sysmem.", "Пресет Bannerlator = noconform,sysmem."), Cyber.DIM, 11f))
-        tu.addView(ui.label(tr("TU_AUTOTUNE_ALGO: sysmem / GMEM per render pass", "TU_AUTOTUNE_ALGO — sysmem / GMEM по рендер-пассам"), Cyber.YELLOW, 11f, top = 14))
-        tuAutotuneBtn = ui.ghost(autotuneButtonLabel(), Cyber.YELLOW) { chooseAutotuneDialog() }
-        tu.addView(tuAutotuneBtn, ui.full(View(this), 0))
-        tu.addView(ui.body(tr("profiled times every pass on the GPU in both modes and keeps the faster one. The sysmem / gmem " +
-            "flags below override this choice.",
-            "profiled меряет время GPU каждого пасса в обоих режимах и оставляет быстрый. Флаги " +
-            "sysmem / gmem ниже перекрывают этот выбор."), Cyber.DIM, 11f))
-        tu.addView(ui.label(tr("IR3_SHADER_DEBUG: the ir3 shader compiler", "IR3_SHADER_DEBUG — компилятор шейдеров ir3"), Cyber.YELLOW, 11f, top = 14))
-        ir3DebugBtn = ui.ghost(ir3DebugButtonLabel(), Cyber.YELLOW) { chooseIr3DebugDialog() }
-        tu.addView(ir3DebugBtn, ui.full(View(this), 0))
-        tu.addView(ui.body(tr("With a value set, a separate pipeline cache file is used: the first start compiles the shaders " +
-            "again.",
-            "Со значением используется свой файл кэша пайплайнов: первый запуск компилирует шейдеры " +
-            "заново."), Cyber.DIM, 11f))
-        for (group in TuDebugFlags.GROUPS) {
-            tu.addView(ui.label(group.title, Cyber.YELLOW, 11f, top = 14))
-            for (flag in group.flags) {
-                val cb = ui.check(flag.name, flag.hint, flag.name in tuFlags) { on ->
-                    if (on) tuFlags += flag.name else tuFlags -= flag.name
-                    refreshTuDebug()
-                    savePrefs()
-                }
-                tuChecks[flag.name] = cb
-                tu.addView(cb)
-            }
-        }
-        tu.addView(ui.label(tr("Extra TU_DEBUG flags (comma-separated)", "Дополнительные флаги TU_DEBUG (через запятую)"), top = 14))
-        tuDebugExtra = ui.input(prefs().getString(LogStorage.KEY_TU_DEBUG_EXTRA, "") ?: "")
-        tuDebugExtra.hint = tr("e.g. flag1,flag2", "напр. flag1,flag2")
-        tuDebugExtra.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) { refreshTuDebug() }
-        })
-        tu.addView(tuDebugExtra)
-        refreshTuDebug()
-        debugBody.addView(tu, ui.panelLp())
-
         // A/B of the runtime audit (docs/runtime-audit.md, phase 2): each switch brings back the old code path of
         // one change, to compare two runs of the same scene. Read when the game starts.
         val ab = ui.panel(Cyber.CYAN)
-        ab.addView(ui.header("05", tr("Runtime A/B", "A/B рантайма"), "AUDIT"))
+        ab.addView(ui.header("04", tr("Runtime A/B", "A/B рантайма"), "AUDIT"))
         ab.addView(ui.body(tr("Old code paths, to compare a run with and without a runtime change on the same scene. " +
             "Leave them off for normal play. Applied at the next game start.",
             "Старые пути кода, чтобы сравнить прогон с изменением рантайма и без него на одной сцене. Для обычной " +
@@ -1447,26 +1113,16 @@ class MainActivity : Activity() {
                 "sched_yield игры сначала ждёт без системного вызова, потом уступает ядро, а в долгих ожиданиях " +
                 "спит 50 мкс."))
         abToggle(CyPortJni.EXP_NO_ROBUST_IMAGE, tr("robustImageAccess off", "robustImageAccess выключен"),
-            tr("The driver no longer bounds-checks image reads and writes. May be faster on the Qualcomm driver; " +
-                "if the GPU device is lost, turn it back on.",
-                "Драйвер перестаёт проверять границы при чтении и записи текстур. Может быть быстрее на драйвере " +
-                "Qualcomm; если устройство GPU теряется, включите обратно."))
+            tr("The driver no longer bounds-checks image reads and writes; if GPU faults occur, turn it back on.",
+                "Драйвер перестаёт проверять границы при чтении и записи текстур; при сбоях GPU включите обратно."))
         abToggle(CyPortJni.EXP_RAM_8GB, tr("Simulate an 8 GB phone", "Эмуляция телефона 8 ГБ"),
             tr("At start the game process takes the RAM above an 8 GB phone's as GPU memory (it cannot be swapped) " +
                 "and keeps it; the game gets the 8 GB budgets. For memory tests on a phone with more RAM.",
                 "При запуске процесс игры занимает ОЗУ сверх телефона на 8 ГБ памятью GPU (она не уходит в swap) и " +
                 "держит её; игра получает бюджеты 8 ГБ. Для проверки памяти на телефоне, где ОЗУ больше."))
-        abToggle(CyPortJni.EXP_ARGS_RING_DELAY, tr("Args ring delay (Adreno 830 test)", "Задержка кольца аргументов (тест Adreno 830)"),
-            tr("A used block of the argument ring waits 16 more frames before it is reused. For the second test run " +
-                "on Adreno 830 phones that lose the GPU device; slightly more memory.",
-                "Использованный блок кольца аргументов ждёт ещё 16 кадров, прежде чем снова пойти в дело. Для " +
-                "второго тестового запуска на телефонах с Adreno 830, где теряется устройство GPU; чуть больше памяти."))
-        abToggle(CyPortJni.EXP_TURNIP_AUTO, tr("Turnip: GMEM allowed", "Turnip: разрешить GMEM"),
-            tr("Turnip drivers only. Turnip picks GMEM or sysmem for each render pass itself instead of always sysmem. " +
-                "May show single dark objects for a frame on some drivers. For the Adreno 830 crash test.",
-                "Только для драйверов Turnip. Turnip сам выбирает GMEM или sysmem для каждого прохода вместо " +
-                "постоянного sysmem. На некоторых драйверах возможны тёмные объекты на один кадр. Для теста " +
-                "вылетов на Adreno 830."))
+        abToggle(CyPortJni.EXP_ARGS_RING_DELAY, tr("Args ring delay", "Задержка кольца аргументов"),
+            tr("A used block of the argument ring waits 16 more frames before it is reused (slightly more memory).",
+                "Использованный блок кольца аргументов ждёт ещё 16 кадров, прежде чем снова пойти в дело."))
         ab.addView(ui.label(tr("CPU count told to the game", "Число ядер для игры"), top = 10))
         // "System" = the cores the game may use (all, or the "CPU cores" choice); then this phone's own count and the
         // two below it (the field holds up to 15).
@@ -1484,21 +1140,11 @@ class MainActivity : Activity() {
         return col
     }
 
-    private fun refreshTuDebug() {
-        if (!::tuDebugExtra.isInitialized) return
-        val v = tuDebugString()
-        tuDebugValue.text = if (v.isEmpty()) tr("TU_DEBUG not set", "TU_DEBUG не задан") else "TU_DEBUG=$v"
-    }
-
     /** What the debug tab adds to the next launch ("" = nothing: the switch is off or nothing is set). */
-    private fun debugSummary(driver: DriverStore.Driver?): String {
+    private fun debugSummary(): String {
         if (!debugMode) return ""
         val parts = ArrayList<String>()
         if (alarmSec != 0) parts += tr("limit $alarmSec s", "лимит $alarmSec с")
-        val tu = tuDebugString()
-        if (tu.isNotEmpty()) parts += "TU_DEBUG=$tu"
-        if (driver != null && driver.isMesa && tuAutotune.isNotEmpty()) parts += "autotune=$tuAutotune"
-        if (driver != null && driver.isMesa && ir3Debug.isNotEmpty()) parts += "ir3=$ir3Debug"
         if (perfDiag) parts += tr("diagnostics", "диагностика")
         if (debugLog) parts += tr("debug log", "debug-лог")
         if (shaderDebug) parts += tr("shader debugging", "отладка шейдеров")
@@ -1546,7 +1192,7 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- status
 
     private fun refreshStatus() {
-        if (!::pathEdit.isInitialized || !::playStatusBox.isInitialized || !::tuDebugExtra.isInitialized) return
+        if (!::pathEdit.isInitialized || !::playStatusBox.isInitialized) return
         val hasAllFiles = Environment.isExternalStorageManager()
         permStatusText.text = if (hasAllFiles) tr("All-files access: granted", "Доступ ко всем файлам: выдан") else
             tr("All-files access is not granted: it is needed to read the game and write logs.",
@@ -1594,7 +1240,6 @@ class MainActivity : Activity() {
         }
 
         // The start panel: what the next launch will use.
-        val driver = DriverStore.find(this, driverId)
         playStatusBox.removeAllViews()
         if (blocker == null && exeOk) {
             val filesStat = when {
@@ -1606,7 +1251,7 @@ class MainActivity : Activity() {
             playStatusBox.addView(filesStat)
         }
         playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Cyber.TEXT))
-        playStatusBox.addView(ui.stat(tr("Driver", "Драйвер"), driver?.name ?: tr("System", "Системный"), if (driver != null) Cyber.CYAN else Cyber.TEXT))
+        playStatusBox.addView(ui.stat("GPU", "Mali-G925 (System)", Cyber.CYAN))
         if (live.frameGen != 0) {
             // LSFG needs the player's Lossless.dll.
             val ok = lsfgDll().exists()
@@ -1617,10 +1262,7 @@ class MainActivity : Activity() {
         if (live.fpsLimit != 0) playStatusBox.addView(ui.stat(tr("FPS limit", "Лимит FPS"), "${live.fpsLimit}", Cyber.CYAN))
         if (gameRamMb != 0) playStatusBox.addView(ui.stat(tr("Memory for the game", "Память для игры"), tr("${gameRamMb / 1024} GB", "${gameRamMb / 1024} ГБ"), Cyber.YELLOW))
         if (live.cpuMask != 0L) playStatusBox.addView(ui.stat(tr("CPU cores", "Ядра CPU"), live.cpuSummary(), Cyber.YELLOW))
-        if (live.gpuTurbo != LiveSettings.TURBO_OFF) {
-            playStatusBox.addView(ui.stat("GPU Turbo", LiveSettings.turboLabel(live.gpuTurbo), Cyber.YELLOW))
-        }
-        val dbg = debugSummary(driver)
+        val dbg = debugSummary()
         if (dbg.isNotEmpty()) {
             playStatusBox.addView(ui.body(tr("DEBUG: $dbg", "ОТЛАДКА: $dbg"), Cyber.YELLOW, 10.5f).apply { typeface = Cyber.MONO })
         }
@@ -1712,7 +1354,7 @@ class MainActivity : Activity() {
             .setPositiveButton("OK", null)
             .setNeutralButton(tr("Copy", "Скопировать")) { _, _ ->
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("CyPort-Android game files", text))
+                cm.setPrimaryClip(ClipData.newPlainText("cyport-mali game files", text))
                 Toast.makeText(this, tr("Copied", "Скопировано"), Toast.LENGTH_SHORT).show()
             }
             .show()
@@ -1755,8 +1397,6 @@ class MainActivity : Activity() {
             selectTab(TAB_SYSTEM)
             return
         }
-        val driver = DriverStore.find(this, driverId)
-        val mesa = driver != null && driver.isMesa
         // The debug tab's switch: off = none of its values reach the game.
         val dbg = debugMode
 
@@ -1779,14 +1419,8 @@ class MainActivity : Activity() {
             val (_, w, h) = GameActivity.resolutionForHeight(renderHeight)
             putExtra(GameActivity.EXTRA_RENDER_WIDTH, w)
             putExtra(GameActivity.EXTRA_RENDER_HEIGHT, h)
-            putExtra(GameActivity.EXTRA_VK_DRIVER_DIR, driver?.dir?.absolutePath ?: "")
-            putExtra(GameActivity.EXTRA_VK_DRIVER_LIB, driver?.libraryName ?: "")
-            putExtra(GameActivity.EXTRA_TU_DEBUG, if (dbg) tuDebugString() else "")
-            putExtra(GameActivity.EXTRA_TU_AUTOTUNE, if (dbg && mesa) tuAutotune else "")
-            putExtra(GameActivity.EXTRA_IR3_DEBUG, if (dbg && mesa) ir3Debug else "")
-            putExtra(GameActivity.EXTRA_GPU_TURBO, live.gpuTurbo)
             putExtra(GameActivity.EXTRA_PSO_WARMUP, psoWarmup)
-            putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
+            putExtra(GameActivity.EXTRA_PERF_DIAG, perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
@@ -1871,7 +1505,6 @@ class MainActivity : Activity() {
                     Toast.makeText(this, tr("Log saved: ${src.name}", "Лог сохранён: ${src.name}"), Toast.LENGTH_SHORT).show()
                 }
             }
-            REQ_PICK_DRIVER -> installDriver(uri)
             REQ_PICK_LSFG -> installLsfgDll(uri)
         }
     }
@@ -1918,7 +1551,7 @@ class MainActivity : Activity() {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
             putExtra(Intent.EXTRA_STREAM, LogFileProvider.uriForLogFile(this@MainActivity, f))
-            putExtra(Intent.EXTRA_SUBJECT, "CyPort-Android log ${f.name}")
+            putExtra(Intent.EXTRA_SUBJECT, "cyport-mali log ${f.name}")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         startActivity(Intent.createChooser(send, tr("Send log ${f.name}", "Отправить лог ${f.name}")))
@@ -1954,7 +1587,7 @@ class MainActivity : Activity() {
 
     private fun copyTailToClipboard() {
         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText("CyPort-Android Log", logPreviewText.text))
+        cm.setPrimaryClip(ClipData.newPlainText("cyport-mali Log", logPreviewText.text))
         Toast.makeText(this, tr("Log tail copied", "Хвост лога скопирован"), Toast.LENGTH_SHORT).show()
     }
 

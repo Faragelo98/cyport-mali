@@ -396,16 +396,21 @@ std::unique_ptr<GpuAllocator::Block> GpuAllocator::make_block(Pool& p) {
 void GpuAllocator::add_block_locked(Pool& p, std::unique_ptr<Block> b) CYP_NO_THREAD_SAFETY_ANALYSIS {
     // Caller holds p.mtx.
     Block* blk = b.get();
+    // Reserve a 64 KiB mapped BDA guard tail at the top of every linear buffer block (b->whole still maps the entire
+    // 16 MiB block into Mali's GPU MMU), so BDA constant/struct loads near the end of the highest sub-allocated buffer
+    // in a block never cross into an unmapped GPU page.
+    const VkDeviceSize tail_guard = (p.kind == kLinear && blk->size > (1ULL << 20)) ? (64ULL << 10) : 0;
+    blk->fence_bytes = tail_guard;
     Node* n = p.new_node();
     n->block = blk;
     n->off = 0;
-    n->size = blk->size;
+    n->size = blk->size - tail_guard;
     blk->first = n;
     // A 4 GiB boundary of the GPU address space inside the block: the granule below it is a fence, so no range
     // spans it (the shaders' pointer guard works on the two 32-bit halves of an address).
     if (blk->gpu != 0) {
         constexpr VkDeviceAddress k4G = VkDeviceAddress{1} << 32;
-        const VkDeviceAddress hi = blk->gpu + blk->size;
+        const VkDeviceAddress hi = blk->gpu + n->size;
         const VkDeviceAddress boundary = (hi - 1) & ~(k4G - 1);
         if (boundary > blk->gpu) {
             const VkDeviceSize at = boundary - blk->gpu;  // block memory is page-aligned: a multiple of kGranule
@@ -416,7 +421,7 @@ void GpuAllocator::add_block_locked(Pool& p, std::unique_ptr<Block> b) CYP_NO_TH
             }
             if (fence->size > kGranule) p.insert_free(p.split(fence, kGranule));
             fence->fence = true;
-            blk->fence_bytes = kGranule;
+            blk->fence_bytes += kGranule;
             CYP_LOGI(kTag, "GPU allocator: block of memory type %u at GPU 0x%llx crosses the 4 GiB boundary 0x%llx: "
                      "fenced", p.type, static_cast<unsigned long long>(blk->gpu),
                      static_cast<unsigned long long>(boundary));

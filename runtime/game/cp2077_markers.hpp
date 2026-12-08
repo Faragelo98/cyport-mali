@@ -33,19 +33,17 @@ struct MarkerSettings {
     bool async_render_pso = false;  // cyport_async_pso_compile = true: render PSOs compiled by the pool (experiment)
     bool pipeline_library = true;   // cyport_no_pipeline_library = false: no pipeline-library fast link (0.1.270)
     bool compute_precompile = true; // cyport_no_compute_precompile = false: compute pipelines only at first dispatch
-    // cyport_relaxed_precision: RelaxedPrecision experiment. Without the file the default list below; with it, the
-    // file's words (empty = every fragment and compute shader); "off" / "none" turns it off.
-    // fs:7249 left the default on 2026-12-03: the real Turnip compiler gives it 30 registers / 6 waves with and
-    // without fp16 and 5-7 % more instructions with it (docs/optimization-audit-9.md, section 6).
+    // cyport_relaxed_precision: RelaxedPrecision FP16 ALU pass on Arm Mali-G925 (2x FP16 FMA throughput + half-width
+    // Valhall registers) across all fragment and compute shaders while spirv_relaxed.cpp keeps vertex shaders,
+    // coordinates, addresses, comparisons, derivatives, and out-of-range constants in full FP32.
     bool relaxed_precision = true;
-    std::string relaxed_shaders = "fs:8b3c fs:9f78";
+    std::string relaxed_shaders = "fs cs";
     uint32_t sync_test_sites = 0;   // cyport_sync_test words (MetalDebugOptions::sync_test_sites)
     bool sync_test_serial = false;  //   ... the word "serial"
     bool depth_clamp = true;        // cyport_no_depth_clamp = false: setDepthClipMode:Clamp ignored
     uint32_t shader_quirks = 0;     // cyport_shader_quirks: Qualcomm shader variants (MetalDebugOptions bits)
     bool prerotate = true;          // cyport_no_prerotate = false: the compositor rotates every frame
     bool raw_galaxy = false;        // cyport_raw_galaxy: guest libGalaxy.dylib instead of the offline GOG shim
-    bool turnip_gmem = false;       // cyport_turnip_gmem: Turnip chooses GMEM / sysmem itself (no TU_DEBUG sysmem)
     uint32_t args_ring_delay = 0;   // cyport_args_ring_delay [N]: args ring chunks idle N presents before reuse (16)
     // cyport_vk_validation: Khronos validation layer (debug APK only) with synchronization validation; the word
     // "core" adds the core checks. Passed to the Vulkan context as CYPORT_VK_VALIDATION=sync|core.

@@ -1608,34 +1608,66 @@ namespace {
 // command buffers and calls std::mutex::lock (the frames-in-flight counter): the checkpoint fires there. The words
 // around the call are compared first; a different game build leaves it disarmed.
 void arm_fg_present_checkpoint(const loader::LoadedImage& img) {
-    constexpr uint64_t kWindowVm = 0x103a969a8;
-    constexpr uint64_t kReturnVm = 0x103a969c0;  // after `bl std::mutex::lock` at 0x103a969bc
-    static constexpr uint32_t kExpected[] = {
-        0xf9401be0,  // ldr  x0, [sp, #0x30]
-        0xb4000400,  // cbz  x0, 0x103a96a2c
-        0x3940e3e8,  // ldrb w8, [sp, #0x38]
-        0x7100051f,  // cmp  w8, #0x1
-        0x540002a0,  // b.eq 0x103a96a0c
-        0x94604762,  // bl   0x1052a8744 (stub: std::__1::mutex::lock)
-        0x3900e3f9,  // strb w25, [sp, #0x38]
-        0xb9411668,  // ldr  w8, [x19, #0x114]
-        0x71000508,  // subs w8, w8, #0x1
-        0xb9011668,  // str  w8, [x19, #0x114]
+    struct Variant {
+        uint64_t window_vm;
+        uint64_t return_vm;
+        uint32_t expected[10];
     };
-    const auto* first = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm));
-    const auto* last = static_cast<const uint8_t*>(img.vm_to_host(kWindowVm + sizeof(kExpected) - 1));
-    if (!first || !last || std::memcmp(first, kExpected, sizeof(kExpected)) != 0) {
+    static constexpr Variant kVariants[] = {
+        {
+            0x103a969a8,  // GOG 2.5.0
+            0x103a969c0,  // after `bl std::mutex::lock` at 0x103a969bc
+            {
+                0xf9401be0,  // ldr  x0, [sp, #0x30]
+                0xb4000400,  // cbz  x0, ...
+                0x3940e3e8,  // ldrb w8, [sp, #0x38]
+                0x7100051f,  // cmp  w8, #0x1
+                0x540002a0,  // b.eq ...
+                0x94604762,  // bl   stub: std::__1::mutex::lock
+                0x3900e3f9,  // strb w25, [sp, #0x38]
+                0xb9411668,  // ldr  w8, [x19, #0x114]
+                0x71000508,  // subs w8, w8, #0x1
+                0xb9011668,  // str  w8, [x19, #0x114]
+            },
+        },
+        {
+            0x1044d8124,  // AppStore 2.5.0
+            0x1044d813c,  // after `bl std::mutex::lock` at 0x1044d8138
+            {
+                0xf9401be0,  // ldr  x0, [sp, #0x30]
+                0xb4000400,  // cbz  x0, ...
+                0x3940e3e8,  // ldrb w8, [sp, #0x38]
+                0x7100051f,  // cmp  w8, #0x1
+                0x540002a0,  // b.eq ...
+                0x94375a86,  // bl   stub: std::__1::mutex::lock
+                0x3900e3f9,  // strb w25, [sp, #0x38]
+                0xb9411668,  // ldr  w8, [x19, #0x114]
+                0x71000508,  // subs w8, w8, #0x1
+                0xb9011668,  // str  w8, [x19, #0x114]
+            },
+        },
+    };
+    uint64_t matched_return_vm = 0;
+    for (const Variant& v : kVariants) {
+        const auto* first = static_cast<const uint8_t*>(img.vm_to_host(v.window_vm));
+        const auto* last = static_cast<const uint8_t*>(img.vm_to_host(v.window_vm + sizeof(v.expected) - 1));
+        if (first && last && std::memcmp(first, v.expected, sizeof(v.expected)) == 0) {
+            matched_return_vm = v.return_vm;
+            break;
+        }
+    }
+    if (matched_return_vm == 0) {
         CYP_LOGW(kTag, "Autorelease checkpoint NOT armed: the code at vm 0x%llx is not the frame-generation present "
                  "loop this runtime knows (different game build?). Its drawables / command buffers / blit encoders "
                  "will stay alive (the pool-less autorelease warning names that thread).",
-                 static_cast<unsigned long long>(kWindowVm));
+                 static_cast<unsigned long long>(kVariants[0].window_vm));
         return;
     }
-    const auto ra = reinterpret_cast<uintptr_t>(img.vm_to_host(kReturnVm));
+    const auto ra = reinterpret_cast<uintptr_t>(img.vm_to_host(matched_return_vm));
     g_autorelease_checkpoint_ra.store(ra, std::memory_order_release);
     CYP_LOGI(kTag, "Autorelease checkpoint armed: frame-generation present thread, std::mutex::lock returning to vm "
              "0x%llx (host %p); its pool-less autoreleases are released once per loop iteration",
-             static_cast<unsigned long long>(kReturnVm), reinterpret_cast<void*>(ra));
+             static_cast<unsigned long long>(matched_return_vm), reinterpret_cast<void*>(ra));
 }
 }  // namespace
 

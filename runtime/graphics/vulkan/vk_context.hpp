@@ -26,12 +26,6 @@ namespace cyport::gfx::vk {
 // `f` is outside the table.
 std::vector<VkFormat> reinterpret_view_formats(VkFormat f);
 
-// Which Vulkan driver VkContext::init loads. Empty driver_lib = the system driver.
-struct VkDriverConfig {
-    std::string driver_dir;  // directory holding the custom driver .so and its dependencies
-    std::string driver_lib;  // file name of the custom driver HAL (e.g. vulkan.ad07XX.so)
-};
-
 class GpuAllocator;
 
 struct VkAllocatedBuffer {
@@ -95,9 +89,7 @@ public:
     VkContext(const VkContext&) = delete;
     VkContext& operator=(const VkContext&) = delete;
 
-    // driver: optional custom driver; when it cannot be loaded or vkCreateInstance fails on it, the
-    // reason is logged and init continues on the system driver.
-    bool init(ANativeWindow* window, uint32_t width, uint32_t height, const VkDriverConfig* driver = nullptr);
+    bool init(ANativeWindow* window, uint32_t width, uint32_t height);
     void shutdown();
 
     bool create_swapchain(ANativeWindow* window, uint32_t width, uint32_t height);
@@ -114,6 +106,7 @@ public:
     // whether the device really got them.
     void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
     bool supports_ray_query() const { return has_ray_query_; }
+    bool has_load_store_op_none() const { return has_load_store_op_none_; }
     // minAccelerationStructureScratchOffsetAlignment of the device (1 when ray queries are off).
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
     // Caller holds queue_mutex() (and has checked that `image_idx` belongs to the current swapchain).
@@ -340,31 +333,13 @@ public:
     PFN_vkGetImageSubresourceLayout2EXT get_image_layout2() const { return has_img_compression_query_ ? get_image_layout2_ : nullptr; }
     // VK_AMD_buffer_marker enabled: vkCmdWriteBufferMarkerAMD, allowed inside a render pass (null when not enabled).
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker() const { return write_buffer_marker_; }
-    // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
-    // are where another driver needs something requested explicitly.
-    bool is_mesa_turnip() const { return driver_is_turnip_; }
-    bool is_qualcomm_driver() const { return driver_is_qualcomm_; }
-    // Constant buffers as UBOs is on (requested, Qualcomm's driver, every feature present); buffers with uniform usage
-    // are then 256-byte aligned.
+    // Constant buffers through push-descriptor UBOs; buffers with uniform usage are 256-byte aligned.
     bool ubo_cbuffers() const { return ubo_cbuffers_; }
     // No shaderClipDistance (Mali): the translator emulates [[clip_distance]] (metal_shaders.hpp).
     bool clip_distance_emulated() const { return clip_distance_emulated_; }
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set() const { return push_descriptor_set_; }
 
-    // Wave width of translated shaders. The translator models Metal's 32-lane SIMD-groups as the two halves of a
-    // 64-lane wave (air_lower_builtins.cpp, var_sg_lane: ballot words x / y, cluster reads of lanes 0-31 / 32-63).
-    // Adreno 8xx runs only 64-lane waves; Adreno 6xx / 7xx can also run 128 (Turnip then reports subgroupSize 128
-    // and compiles every fragment / compute shader for SubgroupSize 128), which breaks that model on lanes 64-127.
-    static constexpr uint32_t kTranslatorWave = 64;
-    // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo (requiredSubgroupSize 64) for a translated shader of
-    // `stage`, or nullptr when the stage already runs 64-lane waves only or the device cannot be asked.
-    const void* wave64_stage_pnext(VkShaderStageFlagBits stage) const {
-        return (wave64_pinned_stages_ & stage) ? &wave64_info_ : nullptr;
-    }
-    // Most invocations of a compute workgroup with the wave pinned to 64 (maxComputeWorkgroupSubgroups * 64), 0 = no
-    // extra limit.
-    uint32_t wave64_max_invocations() const { return wave64_max_invocations_; }
-    // Subgroup size the translated fragment / compute shaders see: 64 when native or pinned, else the device's.
+    // Subgroup size the translated fragment / compute shaders see (16 on Mali-G925).
     uint32_t translated_subgroup_size() const { return translated_subgroup_size_; }
     // "VS[mwpc=4 ic=2310 ...] Binning VS[...] FS[...]": every executable of `pipe` with its statistics, names
     // shortened to the initials of their words (the full names are logged once, as a legend). Empty when the
@@ -401,8 +376,8 @@ private:
     AllocWindow alloc_win_;
     std::atomic<uint64_t> alloc_busy_ns_{0};
     void collect_display_timing_locked(int64_t now);
-    // Loads the loader (custom first when configured), creates instance_. Logs every fallback.
-    bool create_instance(const std::vector<const char*>& inst_exts, const VkDriverConfig* driver);
+    // Loads the system Vulkan loader and creates instance_.
+    bool create_instance(const std::vector<const char*>& inst_exts);
     // Validation layer (CYPORT_VK_VALIDATION, diagnostic): its messages go to the log as CYP_VKVAL.
     void install_validation_messenger();
     bool validation_ = false;
@@ -455,13 +430,13 @@ private:
     bool has_gpl_ = false;
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
+    bool has_load_store_op_none_ = false;
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
     bool clip_distance_emulated_ = false;
     bool robust_image_off_ = false;
     bool ubo_cbuffers_ = false;
-    bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;
     PFN_vkGetShaderModuleIdentifierEXT get_module_identifier_ = nullptr;
     bool has_img_compression_query_ = false;
@@ -471,12 +446,7 @@ private:
     bool ray_query_requested_ = false;
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
-    bool driver_is_turnip_ = false;
-    VkShaderStageFlags wave64_pinned_stages_ = 0;
-    uint32_t wave64_max_invocations_ = 0;
-    uint32_t translated_subgroup_size_ = kTranslatorWave;
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo wave64_info_{
-        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, nullptr, kTranslatorWave};
+    uint32_t translated_subgroup_size_ = 16;
     std::atomic<bool> exec_legend_logged_{false};
     std::atomic<uint64_t> mem_buffers_{0}, mem_buffers_mapped_{0}, mem_images_{0}, mem_heaps_{0}, mem_heaps_mapped_{0};
     std::atomic<uint64_t> mem_pool_blocks_{0}, mem_pool_used_{0}, img_dedicated_pref_{0};

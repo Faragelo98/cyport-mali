@@ -37,7 +37,6 @@ std::string prop(const char* name) {
 }
 
 std::string vendor_text(const std::string& v) {
-    if (v == "QTI" || v == "QCOM" || v == "Qualcomm Technologies, Inc") return "Qualcomm";
     if (v == "Mediatek" || v == "MediaTek" || v == "MTK") return "MediaTek";
     return v;
 }

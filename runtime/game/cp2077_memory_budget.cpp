@@ -93,12 +93,12 @@ void apply(const Budget& b, bool mip_floor_patched) {
                 }
                 if (!gi_done) {
                     gi_done = cvars::set("Developer/FeatureToggles", "GlobalIllumination", cvars::Type::Bool,
-                                         cvars::Mode::Absolute, 0.0f);
+                                         cvars::Mode::Absolute, 0.0f, /*pinned=*/true);
                     if (gi_done) {
                         cvars::set("Developer/FeatureToggles", "DistantGI", cvars::Type::Bool, cvars::Mode::Absolute,
-                                   0.0f);
-                        CYP_LOGI(kTag, "Memory budget: low-memory mode, global illumination off (its buffers are "
-                                 "151 MiB of GPU memory)");
+                                   0.0f, /*pinned=*/true);
+                        CYP_LOGI(kTag, "Memory budget: low-memory mode, global illumination pinned off (saves 151 MiB "
+                                 "of GPU memory and ~15 ms/frame of Surfel GI compute)");
                     }
                 }
             }

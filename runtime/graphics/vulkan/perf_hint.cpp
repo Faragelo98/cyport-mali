@@ -142,9 +142,12 @@ bool tid_alive(int32_t tid) {
     return access(path, F_OK) == 0;
 }
 
-// The game's frame threads: its job workers (redDispatcher*), its GameThread*s and the committing thread.
+// The game's frame threads: its job workers (redDispatcher*), its primary GameThread (lowest tid; libREDGalaxy64
+// spawns 13 idle background threads that inherit 'GameThread' as comm and would otherwise bloat the ADPF session to
+// 22+ threads, causing MediaTek PowerHAL / FPSGO to dilute uclamp boosts), and the committing thread.
 std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* game_threads) {
     std::vector<int32_t> out;
+    int32_t main_game_tid = 0;
     *workers = *game_threads = 0;
     if (DIR* d = opendir("/proc/self/task")) {
         while (const dirent* e = readdir(d)) {
@@ -154,12 +157,17 @@ std::vector<int32_t> scan_threads(int32_t self, uint32_t* workers, uint32_t* gam
             if (n.rfind("redDispatcher", 0) == 0) {
                 ++*workers;
                 out.push_back(tid);
-            } else if (n.rfind("GameThread", 0) == 0) {
-                ++*game_threads;
+            } else if (n == "cyp-mtl-done" || n == "cyp-fg-pacer") {
                 out.push_back(tid);
+            } else if (n.rfind("GameThread", 0) == 0) {
+                if (main_game_tid == 0 || tid < main_game_tid) main_game_tid = tid;
             }
         }
         closedir(d);
+    }
+    if (main_game_tid > 0) {
+        *game_threads = 1;
+        out.push_back(main_game_tid);
     }
     if (self > 0 && std::find(out.begin(), out.end(), self) == out.end()) out.push_back(self);
     std::sort(out.begin(), out.end());
@@ -553,12 +561,14 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
         actual = std::max<int64_t>(period - wait, kMinActualNs);
         target = std::clamp<int64_t>(static_cast<int64_t>(g_gpu_ema * kTargetScale), kMinTargetNs, kMaxTargetNs);
     } else {
-        // The pacing period: the runtime's frame rate limit when one paces the frames (the caller passes it), else
-        // the measured present period. GPU-bound, the latter is the GPU's frame time, and the CPU threads only have
-        // to finish within it; CPU-bound, the busiest thread runs for about the whole period and the report sits at
-        // the target, so ADPF adds no boost beyond what the governor's own load tracking gives.
-        actual = std::max<int64_t>(cpu.max_ns, kMinActualNs);
-        target = std::clamp<int64_t>(paced_period_ns > 0 ? paced_period_ns : std::llround(g_period_ema), kMinTargetNs,
+        // When an explicit FPS cap paces the frames, use paced_period_ns; when unlocked (paced_period_ns == 0), aim
+        // for 60 FPS (16.67 ms) rather than g_period_ema so a slow frame does not raise the ADPF deadline and cause
+        // MediaTek PowerHAL / FPSGO to downclock the Cortex-X4/X925 clusters to 1.30 GHz in a feedback loop. Also
+        // consider parallel worker load across the 4 performance cores (sum_ns / 4) alongside the single busiest thread.
+        constexpr int64_t kUnlockedTargetNs = 16'666'667;
+        const int64_t parallel_load_ns = cpu.sum_ns / 4;
+        actual = std::max<int64_t>(std::max(cpu.max_ns, parallel_load_ns), kMinActualNs);
+        target = std::clamp<int64_t>(paced_period_ns > 0 ? paced_period_ns : kUnlockedTargetNs, kMinTargetNs,
                                      kMaxTargetNs);
     }
     if (!g_session) {

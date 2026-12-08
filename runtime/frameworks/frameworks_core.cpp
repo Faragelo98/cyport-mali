@@ -883,7 +883,7 @@ NSOperatingSystemVersion nspi_operatingSystemVersion(objc::ObjcObject*, objc::SE
 }
 void* nspi_operatingSystemVersionString(objc::ObjcObject*, objc::SEL) {
     // The macOS version the game is told, with the phone's real Android release after it.
-    static const std::string s_text = "Version 15.5 (CyPort-Android Android " +
+    static const std::string s_text = "Version 15.5 (cyport-mali Android " +
                                       (device::info().android_release.empty() ? std::string("?")
                                                                               : device::info().android_release) + ")";
     return make_nsstring(s_text.c_str());
@@ -1417,7 +1417,7 @@ void register_virtual_game_controller() {
         return s_cat;
     }));
     objc::register_method(cls_ctrl, "vendorName", reinterpret_cast<IMP>(+[](GCControllerObj*, objc::SEL) -> void* {
-        static void* s_name = make_nsstring("CyPort-Android Virtual Controller");
+        static void* s_name = make_nsstring("cyport-mali Virtual Controller");
         return s_name;
     }));
     objc::register_method(cls_ctrl, "playerIndex", reinterpret_cast<IMP>(+[](GCControllerObj* c, objc::SEL) -> int64_t {
@@ -2260,6 +2260,7 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
         "CHHapticEventParameter", "CHHapticPattern",
         "AVAudioChannelLayout", "AVAudioEngine", "AVAudioEnvironmentNode",
         "AVAudioFormat", "AVAudioSourceNode", "MXMetricManager",
+        "BAAssetPackManager", "BADownloadManager",
     };
     for (const char* cname : extra_classes) {
         objc::register_class(cname, nsobj);
@@ -2962,6 +2963,9 @@ void register_framework_shims(loader::SymbolResolver& resolver) {
     }));
     objc::register_method(cls_bundle, "bundleIdentifier", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
         return make_nsstring("com.cdprojektred.Cyberpunk2077");
+    }));
+    objc::register_method(cls_bundle, "appStoreReceiptURL", reinterpret_cast<objc::IMP>(+[](objc::ObjcObject*, objc::SEL) -> void* {
+        return nullptr;
     }));
     reg_cls("NSBundle");
 }

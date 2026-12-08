@@ -144,6 +144,10 @@ LoadedImage* DyldRuntime::load_image_locked(const std::string& path, std::string
         if (is_apple_system_path(dep.name)) {
             continue;
         }
+        if (dylib_basename(dep.name) == "libGameServicesAppStore.dylib") {
+            CYP_LOGI(kTag, "Skipping %s load (served by offline GameServices shim)", dep.name.c_str());
+            continue;
+        }
         std::string dep_path = resolve_dylib_path(dep.name, parsed);
         if (!std::filesystem::exists(dep_path)) {
             if (dep.weak) {
