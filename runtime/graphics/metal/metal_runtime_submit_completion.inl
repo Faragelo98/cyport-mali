@@ -32,11 +32,15 @@ struct EventSignal {
     std::atomic<uint64_t>* value = nullptr;  // MTLSharedEvent signaled_value
     void* event = nullptr;
     uint64_t target = 0;
+    bool shared = false;  // CypMTLSharedEvent (timeline semaphore) vs plain MTLEvent (VkEvent mirror)
+    VkEvent vk_event = VK_NULL_HANDLE;  // plain MTLEvent's VkEvent mirror, set when the signal is applied
 };
 struct EventWait {
     const void* event = nullptr;
     std::atomic<uint64_t>* value = nullptr;  // MTLSharedEvent signaled_value (the CPU side of the event)
     uint64_t target = 0;
+    bool shared = false;  // as above
+    VkEvent vk_event = VK_NULL_HANDLE;  // plain MTLEvent's VkEvent mirror, reset when the wait is queued
 };
 // Present gate (0.1.242): the encodeWaitForEvent:value: waits of a presenting command buffer that nothing committed
 // before it satisfies (ev_order::on_commit), i.e. values the CPU (setSignaledValue:) or a later command buffer sets.
@@ -102,6 +106,9 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
     // Phase 2 item 4 state kept in the object itself (all empty for a command buffer that completed: commit dropped its
     // args ring references, trace_submit took its trace, the completion thread released its inline keeps).
     auto* cb = static_cast<CypMTLCommandBuffer*>(o);
+    bcn::scratch_erase(cb);  // 0.1.307: drop the BC decode scratch arena (and its map slot) with the object, so a
+                             // later command buffer at this address starts clean and dead entries cannot fill the
+                             // 32-slot map; no GPU work references the arena now (see scratch_erase).
     args_release_refs(cb);
     (void)take_cb_trace(cb);
     const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), CypMTLCommandBuffer::kKeepInline);
@@ -139,6 +146,7 @@ void drawable_dtor(objc::ObjcObject* o) {
 
 struct PendingCompletion {
     uint64_t seq = 0;
+    uint64_t batch = 0;  // 0.1.303 (submit): flush id of the vkQueueSubmit call this entry rode in (0 = unbatched)
     VkFence fence = VK_NULL_HANDLE;
     CypMTLCommandBuffer* cb = nullptr;  // retained until the handlers ran
     CbSyncInfo sync;
@@ -393,6 +401,116 @@ bool wait_shared_event(std::atomic<uint64_t>* value, uint64_t v, uint64_t timeou
                             [&] { return value->load(std::memory_order_acquire) >= v; });
 }
 
+// --- MTLSharedEvent <-> VK_KHR_timeline_semaphore (0.1.303) ------------------------------------------
+// Each shared event gets one timeline semaphore (VK_SEMAPHORE_TYPE_TIMELINE, initial value 0), created lazily
+// on first use. The semaphore's value is a high-water mark only: the highest value this runtime has signalled
+// on the GPU (a submit signal op, or vkSignalSemaphore from the CPU). The CPU-side signaled_value atomic stays
+// the source of truth for the game; the semaphore only lets the GPU wait for / signal values.
+// A side table keyed by the event pointer, not a field of SharedEvent: ExtraMetalTypes lives in
+// metal_runtime_setup_register.inl, included after this file, so this file cannot name it. The event pointer is
+// a stable key (the command buffer retains the event until its signals were applied, and the FSR 3 pacing
+// events live for the whole run). Semaphores are never destroyed before shutdown: an event's semaphore dies
+// with the device, like every other handle the runtime leaks on exit.
+struct TimelineSemState {
+    VkSemaphore sem = VK_NULL_HANDLE;
+    uint64_t gpu_value = 0;  // highest value signalled on the GPU, in submission order
+};
+std::mutex g_timeline_mtx;
+std::unordered_map<const void*, TimelineSemState> g_timeline_sems;
+std::atomic<uint64_t> g_stat_timeline_signals{0}, g_stat_timeline_waits{0}, g_stat_timeline_cpu_signals{0};
+std::atomic<uint64_t> g_stat_timeline_skipped{0};  // signal ops not attached: value not above the GPU mark
+
+// Creates the event's timeline semaphore (caller holds g_timeline_mtx). VK_NULL_HANDLE when timeline
+// semaphores are unavailable — the feature is enabled at device creation whenever the driver offers it
+// (vk_context.cpp, en12.timelineSemaphore), never twice — or when creation fails; the caller then falls back
+// to the CPU-only machinery.
+VkSemaphore timeline_sem_create_locked(const void* ev) {
+    if (!g_vk || !g_vk->supports_timeline_semaphore()) return VK_NULL_HANDLE;
+    VkSemaphoreTypeCreateInfo tci{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    tci.initialValue = 0;
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    sci.pNext = &tci;
+    VkSemaphore sem = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(g_vk->device(), &sci, nullptr, &sem) != VK_SUCCESS) return VK_NULL_HANDLE;
+    static std::atomic<uint32_t> s_logs{0};
+    if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+        CYP_LOGI(kTag, "MTLSharedEvent %p: timeline semaphore created (VK_SEMAPHORE_TYPE_TIMELINE, initial 0)",
+                 ev);
+    }
+    return sem;
+}
+
+// Attach a GPU signal op for `target` to the submit of the command buffer that encoded it. True = attach
+// (sem, target); false = do not attach. A value that is not above the GPU high-water mark must not be
+// signalled: a timeline semaphore only moves forward, and signalling a value <= its current value is invalid
+// (a second signal of the same value, or an older one, keeps the CPU-side application only).
+bool timeline_attach_signal(const void* ev, uint64_t target, VkSemaphore& out) {
+    if (!ev || !g_vk || !g_vk->supports_timeline_semaphore()) return false;
+    std::lock_guard lock(g_timeline_mtx);
+    TimelineSemState& st = g_timeline_sems[ev];
+    if (st.sem == VK_NULL_HANDLE) {
+        st.sem = timeline_sem_create_locked(ev);
+        if (st.sem == VK_NULL_HANDLE) {
+            g_timeline_sems.erase(ev);
+            return false;
+        }
+    }
+    if (target <= st.gpu_value) {
+        g_stat_timeline_skipped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    st.gpu_value = target;
+    out = st.sem;
+    g_stat_timeline_signals.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// Attach a GPU wait op for `target`. True = attach (sem, target). Only when the value was already signalled
+// on the GPU (an earlier submission's signal op, or a CPU vkSignalSemaphore): a wait for a value nobody has
+// signalled yet must NOT ride on the submit. On this single queue a later command buffer's signal would sit
+// behind the waiter and never run (deadlock), and a CPU signal that never comes (frame generation switched off
+// with a present in flight) would stall the queue for ever — the present gate's 200 ms timeout exists for
+// exactly that case. Those waits keep the CPU-side present gate (ev_order::on_commit); the GPU work runs and
+// only the present is held, as before.
+bool timeline_attach_wait(const void* ev, uint64_t target, VkSemaphore& out) {
+    if (!ev || !g_vk || !g_vk->supports_timeline_semaphore()) return false;
+    std::lock_guard lock(g_timeline_mtx);
+    auto it = g_timeline_sems.find(ev);
+    if (it == g_timeline_sems.end() || it->second.sem == VK_NULL_HANDLE || it->second.gpu_value < target) {
+        return false;
+    }
+    out = it->second.sem;
+    g_stat_timeline_waits.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+// -setSignaledValue: from the CPU. Mirrors the CPU value onto the GPU counter so a GPU wait attached later can
+// observe it. Only when the event already has a semaphore and the value moves the GPU counter forward;
+// signalling a value <= the current counter is invalid, and a failure leaves gpu_value unchanged so a later
+// attach cannot wait on a value the driver never got. The CPU atomic (set_shared_event_value) stays the
+// source of truth for the game either way.
+void timeline_cpu_signal(const void* ev, uint64_t v) {
+    if (!ev || !g_vk || !g_vk->supports_timeline_semaphore()) return;
+    std::lock_guard lock(g_timeline_mtx);
+    auto it = g_timeline_sems.find(ev);
+    if (it == g_timeline_sems.end() || it->second.sem == VK_NULL_HANDLE || v <= it->second.gpu_value) return;
+    VkSemaphoreSignalInfo sii{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
+    sii.semaphore = it->second.sem;
+    sii.value = v;
+    if (vkSignalSemaphore(g_vk->device(), &sii) != VK_SUCCESS) {
+        static std::atomic<uint32_t> s_logs{0};
+        if (s_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+            CYP_LOGW(kTag, "MTLSharedEvent %p: vkSignalSemaphore(%llu) failed: the GPU counter stays at %llu",
+                     ev, static_cast<unsigned long long>(v),
+                     static_cast<unsigned long long>(it->second.gpu_value));
+        }
+        return;
+    }
+    it->second.gpu_value = v;
+    g_stat_timeline_cpu_signals.fetch_add(1, std::memory_order_relaxed);
+}
+
 // The hold of a gated present (PresentGate above), on the present thread (fg_pacer) after the GPU finished the
 // command buffer. The game's pacing holds a real frame at most half of its 100 ms interval cap; kMaxHoldNs only keeps
 // a value that never comes (frame generation switched off with a present in flight) from stopping the display.
@@ -496,7 +614,14 @@ void completion_thread_main() {
 
         uint32_t status = 4;  // MTLCommandBufferStatusCompleted
         const int64_t wait_start = mono_now_ns();
-        if (pc.fence != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
+        // 0.1.303 (submit): entries of one flush share one fence: the first entry's wait already covered the whole
+        // batch, so later entries of the same flush skip their vkWaitForFences call. The flush id makes the skip
+        // exact: a recycled fence in a later flush has a different id and is waited on again.
+        static VkFence s_batch_fence = VK_NULL_HANDLE;
+        static uint64_t s_batch_id = 0;
+        const bool batch_covered = pc.batch != 0 && pc.fence != VK_NULL_HANDLE && pc.fence == s_batch_fence &&
+                                   pc.batch == s_batch_id;
+        if (pc.fence != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE && !batch_covered) {
             bool warned = false;
             for (;;) {
                 const VkResult r = vkWaitForFences(g_vk->device(), 1, &pc.fence, VK_TRUE, 100000000ULL);
@@ -521,6 +646,13 @@ void completion_thread_main() {
                 break;
             }
         }
+        // 0.1.303 (submit): a wait that ran and succeeded covers the whole flush for the entries after it (above).
+        // Not recorded when the wait was skipped, failed, or never ran (no device): those entries wait for real.
+        if (!batch_covered && pc.fence != VK_NULL_HANDLE && pc.batch != 0 && status == 4 && g_vk &&
+            g_vk->device() != VK_NULL_HANDLE) {
+            s_batch_fence = pc.fence;
+            s_batch_id = pc.batch;
+        }
         const int64_t done_ns = mono_now_ns();
         const int64_t wait_ms = (done_ns - wait_start) / 1'000'000LL;
         if (status == 4 && pc.fence != VK_NULL_HANDLE && wait_ms >= 400) {
@@ -530,12 +662,18 @@ void completion_thread_main() {
                 CYP_LOGW(kTag, "GPU: command buffer #%llu waited %lld ms (possible Mali silent fault / MTK queue reset)",
                          static_cast<unsigned long long>(pc.seq), static_cast<long long>(wait_ms));
                 log_slow_submit_trace(pc.seq);
+                // Mali per-draw records: the work in flight when this submission stuck (no-op unless the records
+                // are on; rate-limited to 4 dumps per run inside dump_recent_draws).
+                dump_recent_draws("slow fence wait");
                 if (g_vk) {
                     const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
                     if (slow_idx == 0 && !fault_addrs.empty()) {
                         std::vector<uint64_t> wild;
                         for (uint64_t a : fault_addrs) {
-                            if (!describe_fault_address(a) && a >= 0x100000) wild.push_back(a);
+                            const bool in_buffer = describe_fault_address(a);
+                            if (!in_buffer && a >= 0x100000) wild.push_back(a);
+                            describe_fault_address_images(a);
+                            if (in_buffer) name_dispatches_holding(a);
                         }
                         scan_buffers_for_fault_pointers(std::move(wild));
                     }
@@ -574,7 +712,13 @@ void completion_thread_main() {
 
         for (const auto& s : pc.sync.signals) {
             // MTLSharedEvent values only move forward.
-            if (s.value && s.value->load(std::memory_order_acquire) < s.target) set_shared_event_value(s.event, s.value, s.target);
+            if (s.value && s.value->load(std::memory_order_acquire) < s.target) {
+                set_shared_event_value(s.event, s.value, s.target);
+                // Plain MTLEvent's VkEvent mirror: the signal is applied now that the GPU finished this command
+                // buffer. No command buffer waits on it yet (encode-time vkCmdWaitEvents is future work); the
+                // atomic above is the source of truth, the VkEvent only mirrors "signalled for this generation".
+                if (s.vk_event != VK_NULL_HANDLE && g_vk) vkSetEvent(g_vk->device(), s.vk_event);
+            }
             g_stat_signals.fetch_add(1, std::memory_order_relaxed);
         }
         g_stat_handlers.fetch_add(pc.sync.completed_handlers.size(), std::memory_order_relaxed);
@@ -617,9 +761,10 @@ void completion_thread_main() {
 
 // Called by cb_commit after vkQueueSubmit (fence may be VK_NULL_HANDLE when the command buffer could not be recorded:
 // it then completes immediately). Under g_submit_mtx: the completion queue's order is the submission order.
-void enqueue_completion(CypMTLCommandBuffer* cb, VkFence fence) CYP_REQUIRES(g_submit_mtx) {
+void enqueue_completion(CypMTLCommandBuffer* cb, VkFence fence, uint64_t batch = 0) CYP_REQUIRES(g_submit_mtx) {
     PendingCompletion pc;
     pc.seq = cb->submit_seq;
+    pc.batch = batch;
     pc.fence = fence;
     pc.cb = cb;
     objc::retain_object(cb);
@@ -792,23 +937,30 @@ void on_cpu_signal(const void* ev, uint64_t v) {
 }
 }  // namespace ev_order
 
-void cb_queue_event_wait(CypMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v) {
+void cb_queue_event_wait(CypMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v,
+                         bool shared, VkEvent vk_event) {
     if (!cb || !ev || !value) return;
     objc::retain_object(static_cast<objc::ObjcObject*>(ev));
+    // Plain MTLEvent's VkEvent mirror: a wait for a value not reached yet arms a new generation (reset), so a
+    // later vkCmdWaitEvents does not pass on a signal from the previous generation.
+    if (!shared && vk_event != VK_NULL_HANDLE && g_vk && value->load(std::memory_order_acquire) < v) {
+        vkResetEvent(g_vk->device(), vk_event);
+    }
     std::lock_guard lock(g_cbsync_mtx);
     CbSyncInfo& info = g_cbsync[cb];
-    info.waits.push_back({ev, value, v});
+    info.waits.push_back({ev, value, v, shared, vk_event});
     info.keep.push_back(static_cast<objc::ObjcObject*>(ev));
 }
 
-void cb_queue_event_signal(CypMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v) {
+void cb_queue_event_signal(CypMTLCommandBuffer* cb, void* ev, std::atomic<uint64_t>* value, uint64_t v,
+                           bool shared, VkEvent vk_event) {
     if (!cb || !ev || !value) return;
     // `value` points into the event object: the command buffer keeps the event alive until the signal was applied
     // (Metal retains it too).
     objc::retain_object(static_cast<objc::ObjcObject*>(ev));
     std::lock_guard lock(g_cbsync_mtx);
     CbSyncInfo& info = g_cbsync[cb];
-    info.signals.push_back({value, ev, v});
+    info.signals.push_back({value, ev, v, shared, vk_event});
     info.keep.push_back(static_cast<objc::ObjcObject*>(ev));
 }
 
@@ -817,6 +969,12 @@ void cb_queue_event_signal(CypMTLCommandBuffer* cb, void* ev, std::atomic<uint64
 void cb_wait_completed(CypMTLCommandBuffer* cb, objc::SEL) {
     if (!cb || cb->submit_seq == 0) return;
     if (g_completed_seq.load(std::memory_order_acquire) >= cb->submit_seq) return;
+    // 0.1.303 (submit): the command buffer may sit in the pending submit batch (not on the queue yet): without
+    // this flush the wait below would hang until some other thread commits enough to flush it.
+    {
+        SubmitLock order;
+        submit_batch_flush_locked();
+    }
     const int64_t t0 = mono_now_ns();
     {
         std::unique_lock lock(g_cq_mtx);

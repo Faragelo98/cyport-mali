@@ -24,11 +24,13 @@ namespace cyport::darwin {
 // from whichever thread created them.
 void set_runtime_thread_policy(bool enabled);
 
-// D4b - EXPERIMENT (default false). Threads that ask for QoS USER_INTERACTIVE (0x21) or USER_INITIATED (0x19) - in
-// this game GameThread and redDispatcher1-7 - and the runtime threads under D4a are bound to the big cores: every
-// core except the slowest class, found at run time from /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq (or
-// cpu_capacity), intersected with the cores the process may use (its cpuset / the launcher's CPU mask). A thread that
-// later asks for a lower class is unbound again. Threads the game creates from a bound thread start unbound.
+// D4b - NEW DEFAULT since 0.1.303 (was an experiment, default false). Threads that ask for QoS USER_INTERACTIVE
+// (0x21) or USER_INITIATED (0x19) - in this game GameThread and redDispatcher1-7 - and the runtime threads under
+// D4a are bound to the big cores: every core except the slowest class, found at run time from
+// /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq (or cpu_capacity), intersected with the cores the process
+// may use (its cpuset / the launcher's CPU mask). A thread that later asks for a lower class is unbound again.
+// Threads the game creates from a bound thread start unbound. apply_ab_switches() hardcodes this on: the launcher
+// toggle is overridden and there is no opt-out yet (0.1.303).
 void set_big_core_affinity(bool enabled);
 
 // D4c - EXPERIMENT (default 0 = the cores the process may use: its cpuset and the launcher's "CPU cores" mask, which
@@ -41,8 +43,14 @@ void set_reported_cpu_count(int count);
 // D2 - EXPERIMENT (default false). sched_yield is staged per thread: the first calls of a run of consecutive calls
 // from one call site pause ~300 ns in user space (no system call), the next ones call sched_yield, and from the 65th
 // call on each one sleeps 50 us. false = every call is a plain sched_yield (counted in both modes; the "Darwin yield"
-// log line shows the calls of each stage and the call sites of long runs).
+// log line shows the calls of each stage and the call sites of long runs). Wired to the launcher toggle since 0.1.303
+// (0.1.302 hardcoded it on while the log line reported the flag bit); first run with launcher flags 0x0 turns it off.
 void set_staged_yield(bool enabled);
+
+// One line with every switch, and the CPU layout, written to the log file once it is open. The setters do NOT call
+// this (they used to fire it on the first call, before the other switches were set); apply_ab_switches() calls it
+// once with every switch applied, and apply_runtime_thread_policy() calls it for paths where that never ran.
+void log_thread_policy_once();
 
 // The runtime's own frame threads call this as their first statement (after naming themselves). `role` is a short
 // word for the log, e.g. "completion", "present", "audio-queue". Cheap; never blocks; logs what it did

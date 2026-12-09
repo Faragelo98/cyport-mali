@@ -351,6 +351,9 @@ bool record(CypMTLCommandBuffer* cb, CypMTLTexture* src, VkImageView swap_view, 
     // The game's own descriptor set / pipeline / dynamic state must be re-sent by its next draw.
     cb->graphics_desc_bound = false;
     cb->raster_owner = nullptr;
+    // 0.1.303 TBDR: draw_pass above set its own viewport/scissor into this command buffer, so the
+    // per-command-buffer cache is stale until the next game draw re-sends its own values.
+    cb_invalidate_vp_sc_locked(cb);
     return true;
 }
 }  // namespace present_up
@@ -569,6 +572,13 @@ bool ensure_targets(uint32_t w, uint32_t h) {
     if (g_targets[0].img.image != VK_NULL_HANDLE && g_target_w == w && g_target_h == h) return true;
     VkDevice dev = g_vk->device();
     if (g_targets[0].img.image != VK_NULL_HANDLE) {
+        // 0.1.303 (submit): flush first: vkDeviceWaitIdle only covers work on the queue, and a batched submission
+        // is not there yet. (Presenting command buffers flush synchronously, so nothing pending here touches the
+        // targets — this is belt and braces for the wait below.)
+        {
+            SubmitLock order;
+            submit_batch_flush_locked();
+        }
         std::lock_guard qlock(g_vk->queue_mutex());
         vkDeviceWaitIdle(dev);
     }

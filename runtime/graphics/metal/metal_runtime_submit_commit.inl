@@ -7,6 +7,7 @@
 
 void cb_present_drawable(CypMTLCommandBuffer* cb, objc::SEL, CypCAMetalDrawable* drw) {
     if (!cb || !drw) return;
+    drw->presented = true;  // 0.1.303 (submit): the acquire guard (layer_next_drawable) reuses only drawables never presented
     ExclusiveRec lock(g_vk_cmd_mtx, kExPresentDrawable);  // the drawable's acquire semaphore and swapchain image state
     if (cb->pending_present && cb->pending_present != drw) g_stat_present_replaced.fetch_add(1, std::memory_order_relaxed);
     cb->pending_present = drw;
@@ -225,7 +226,11 @@ void cb_commit(CypMTLCommandBuffer* cb, objc::SEL) {
     // Frame generation: what the engine plans for this frame and a swapchain image per generated frame. Before the
     // recording lock, because the wait for an image can take a display refresh.
     fg_present::Frame fg_frame;
-    fg_present::plan(cb, fg_frame);
+    // 0.1.303 (submit): LSFG stays out while the game's own FSR 3 frame generation runs. plan() already holds out
+    // while the MetalFX interpolator runs (game_fg::active); this is the FSR 3 half: its presents already alternate
+    // generated and real frames, and generating more from them would acquire a swapchain image per generated frame
+    // for frames made out of generated frames. The query is cached for 100 ms (external_fg).
+    if (!external_fg::active(mono_now_ns())) fg_present::plan(cb, fg_frame);
     cb->commit_unlocked_ns = mono_now_ns();
     const bool legacy = legacy_recording_lock();
     const bool exclusive = legacy || commit_needs_exclusive(cb, fg_frame);
@@ -347,28 +352,222 @@ void cb_record_present_locked(CypMTLCommandBuffer* cb, fg_present::Frame& fg_fra
     if (cb->pending_present) flash_probe::record_locked(cb, present_sync);
 }
 
-// The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
-void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame)
-    CYP_REQUIRES(g_submit_mtx) {
-    {
-        std::lock_guard init_lock(g_init_mtx);
-        flush_init_locked(cb->submit_seq);  // texture init/uploads recorded since the last commit go first in queue order
+// --- Submit batching (0.1.303) ---------------------------------------------------------------------------
+// Up to 0.1.302 every committed command buffer was its own vkQueueSubmit (plus one per earlier chunk), and the
+// completion thread waited on one fence per command buffer: 33-51 submits and 46-49 vkWaitForFences calls per
+// frame in the 0.1.302 logs (Night City 49.4/48.3, benchmark collapse 50.9/48.2), with the submit section itself
+// costing 23.8 ms/frame of GPU starvation in the collapse window. Consecutive non-presenting command buffers now
+// ride in one vkQueueSubmit call instead, flushed on present, shared-event signal, CPU readback (waitUntilCompleted),
+// vkDeviceWaitIdle, or a batch cap. What is preserved exactly, per entry:
+//   * order: entries are submitted in submission-number order, and the completion queue is fed in the same order;
+//     a batch is one vkQueueSubmit call, whose VkSubmitInfo entries execute in order;
+//   * semaphores: each entry keeps its own waits and signals in its own VkSubmitInfo (nothing is merged across
+//     entries), so the acquire / generated-frame / render-done dependencies are the per-command-buffer ones;
+//   * chunks: a buffer's earlier chunks fold into its own VkSubmitInfo, ahead of it — exact, because today each
+//     chunk is its own vkQueueSubmit with no fence and no signals, and the waits sit on the first chunk (or the
+//     buffer); one submit with the same waits, the chunks and the buffer in order, and the signals on it, executes
+//     identically, in order. The only difference on failure: today a failed chunk still leaves earlier chunks
+//     submitted; the batched call submits nothing at all — on a failed submit the device is lost anyway (_exit(75)).
+//   * the init batch still submits immediately at each commit, ahead of the batch (queue order: init, then batch).
+// The fence: one vkQueueSubmit call takes one fence, so the batch shares one — the last non-null fence in batch
+// order. It signals only when the whole call completed, so every entry's completion may wait on it: the first
+// entry's wait blocks, the rest return at once, and the completion thread skips those waits by flush id
+// (submit_completion.inl). The owner entry retires the fence; the other entries' fences were never submitted and
+// go back to the free list. A batch with no fence at all (every entry fenceless) submits with VK_NULL_HANDLE, as
+// those command buffers did before. Completion granularity is coarser within a batch: a command buffer's handlers
+// and MTLSharedEvent signals fire when the whole batch finished, not when its own work finished — the batch is at
+// most 8 buffers committed moments apart, and anything that must not wait (a present, a signal, a CPU readback)
+// flushes first. The completion thread's per-entry done time is the batch fence time for the same reason; the
+// hangcheck clock still starts at the flush (queued_ns), so the 1 s arming threshold cannot be tripped by time an
+// entry spent pending.
+// Flush triggers (all under g_submit_mtx; a pending batch never holds a presenting entry, because a presenting
+// commit flushes synchronously in its own cb_submit_locked, so the present below is always the last entry):
+//   * present, shared-event signal, batch cap (below), waitUntilCompleted (cb_wait_completed), vkDeviceWaitIdle
+//     (the swapchain paths and the frame-generation targets: a wait-idle only covers work on the queue).
+// Timeline semaphore (worker 1, 0.1.303): each entry's MTLSharedEvent waits/signals ride on the batched
+// vkQueueSubmit as a VkTimelineSemaphoreSubmitInfo in that entry's pNext chain (see
+// submit_batch_flush_locked below). The batch fence is still a fence: replacing the completion thread's
+// vkWaitForFences loop with a wait on a queue timeline semaphore (vkWaitSemaphores, value = each entry's
+// submit_seq, signalled at the end of the batch) is still future work — the batch id and the per-entry
+// submit_seq already exist for exactly that.
+constexpr size_t kSubmitBatchCap = 8;  // command buffers per vkQueueSubmit (8-16 briefed; 8 is the conservative end)
+
+struct SubmitBatchEntry {
+    CypMTLCommandBuffer* cb = nullptr;
+    std::vector<VkCommandBuffer> cmds;  // prior_cmds first, then cb->cmd (one VkSubmitInfo for the whole entry)
+    VkSemaphore wait_sems[1 + fg_present::kMaxGen]{};
+    VkPipelineStageFlags wait_stages[1 + fg_present::kMaxGen]{};
+    uint32_t n_wait = 0;
+    VkSemaphore signal_sems[1 + fg_present::kMaxGen]{};
+    uint32_t n_signal = 0;
+    VkFence fence = VK_NULL_HANDLE;               // cb->fence (recycled unless it is the batch's fence)
+    VkSemaphore acquire_sem = VK_NULL_HANDLE;     // cb->acquire_sem (retired with the entry)
+    VkSemaphore render_done_sem = VK_NULL_HANDLE; // cb->render_done_sem (presenting entry: goes to the present)
+    fg_present::Frame fg_frame;                   // generated frames (done_sem assigned at enqueue)
+    CmdOwnedHandles owned;                        // pool, render passes, framebuffers, secondaries
+    bool presents = false;
+};
+std::vector<SubmitBatchEntry> g_submit_batch CYP_GUARDED_BY(g_submit_mtx);
+uint64_t g_submit_batch_id CYP_GUARDED_BY(g_submit_mtx) = 0;
+std::atomic<uint64_t> g_stat_submit_batches{0}, g_stat_submit_batched{0};
+
+// Submits every pending entry in one vkQueueSubmit call, then hands each to the completion thread and retires it,
+// in submission order. Returns the batch's vkQueueSubmit result (VK_SUCCESS when the batch was empty). Requires
+// g_submit_mtx; callers that do not hold it take SubmitLock first (cb_wait_completed, the vkDeviceWaitIdle paths).
+// The present is filled in by the presenting commit itself (cb_submit_locked, from its own entry data) after this
+// returns: a pending batch never holds a presenting entry.
+VkResult submit_batch_flush_locked() CYP_REQUIRES(g_submit_mtx) {
+    if (g_submit_batch.empty()) return VK_SUCCESS;
+    std::vector<SubmitBatchEntry> batch;
+    batch.swap(g_submit_batch);
+    const uint64_t batch_id = ++g_submit_batch_id;
+    static std::atomic<bool> s_logged{false};
+    if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+        CYP_LOGI(kTag, "Submit batching (0.1.303): up to %zu command buffers per vkQueueSubmit, one fence per batch "
+                 "(shared by its completion entries), flushed on present, shared-event signal, waitUntilCompleted, "
+                 "vkDeviceWaitIdle, or %zu buffers", kSubmitBatchCap, kSubmitBatchCap);
     }
-    // The buffer's earlier chunks, pool and parallel sub-encoders (recording of `cb` has ended: nothing adds to them).
-    CmdOwnedHandles owned = take_cmd_handles(cb);
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    bool acquire_pending = (cb->acquire_sem != VK_NULL_HANDLE);
-    trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
-    gpu_timing_note_submit(cb->submit_seq);
-    // The semaphores the main submission signals, taken before the queue lock (R6: from the free list when it has one).
-    // Those a failed chunk submission leaves unused were never signalled and go back to the list below.
-    VkSemaphore new_done = VK_NULL_HANDLE;
-    VkSemaphore new_gen[fg_present::kMaxGen]{};
-    if (cb->pending_present && cb->render_done_sem == VK_NULL_HANDLE) new_done = acquire_semaphore(g_vk->device());
-    for (uint32_t g = 0; g < fg_frame.count; ++g) new_gen[g] = acquire_semaphore(g_vk->device());
+    // Each entry's MTLSharedEvent waits/signals (worker 1, 0.1.303): snapshot under g_cbsync_mtx before the
+    // queue lock (lock order g_submit_mtx -> g_cbsync_mtx, as in ev_order::on_commit); the completion thread
+    // takes the CbSyncInfo only in enqueue_completion, after this submit. Plain MTLEvent entries ride along
+    // for the diagnostics / present gate but never get a timeline op (shared == false). The attach calls take
+    // g_timeline_mtx internally and record the GPU high-water mark: a wait attaches only for a value already
+    // signalled on the GPU, a signal only for a value above the mark (timeline_attach_wait/signal). The ops
+    // ride on the batched vkQueueSubmit below as a VkTimelineSemaphoreSubmitInfo in each entry's pNext chain.
+    struct EntryTimelineOps {
+        VkSemaphore wait_sems[8]{};
+        uint64_t wait_values[8]{};
+        uint32_t n_wait = 0;
+        VkSemaphore signal_sems[8]{};
+        uint64_t signal_values[8]{};
+        uint32_t n_signal = 0;
+        uint32_t dropped = 0;  // shared-event ops skipped only because the per-entry arrays ran out
+    };
+    constexpr uint32_t kMaxTl = 8;  // timeline ops per command buffer; the FSR 3 pacing events use <= 2
+    std::vector<EntryTimelineOps> tl_ops(batch.size());
+    if (g_vk->supports_timeline_semaphore()) {
+        for (size_t bi = 0; bi < batch.size(); ++bi) {
+            SubmitBatchEntry& be = batch[bi];
+            EntryTimelineOps& tlo = tl_ops[bi];
+            std::vector<EventWait> ev_waits;
+            std::vector<EventSignal> ev_signals;
+            {
+                std::lock_guard clock(g_cbsync_mtx);
+                auto it = g_cbsync.find(be.cb);
+                if (it != g_cbsync.end()) {
+                    ev_waits = it->second.waits;
+                    ev_signals = it->second.signals;
+                }
+            }
+            for (const EventWait& w : ev_waits) {
+                if (!w.shared) continue;
+                // Capacity first: timeline_attach_signal must not run for an op that cannot be attached — a
+                // signal it records in the GPU high-water mark has to reach the submit, or a later wait could
+                // block on a value the GPU never signalled. (Same check for waits, for symmetry.)
+                if (tlo.n_wait >= kMaxTl) { ++tlo.dropped; continue; }
+                VkSemaphore sem = VK_NULL_HANDLE;
+                if (timeline_attach_wait(w.event, w.target, sem)) {
+                    tlo.wait_sems[tlo.n_wait] = sem;
+                    tlo.wait_values[tlo.n_wait] = w.target;
+                    ++tlo.n_wait;
+                }
+                // Attach returning false is normal (a wait for a value nobody signalled yet keeps the present
+                // gate); it is not a dropped op.
+            }
+            for (const EventSignal& s : ev_signals) {
+                if (!s.shared) continue;
+                if (tlo.n_signal >= kMaxTl) { ++tlo.dropped; continue; }
+                VkSemaphore sem = VK_NULL_HANDLE;
+                if (timeline_attach_signal(s.event, s.target, sem)) {
+                    tlo.signal_sems[tlo.n_signal] = sem;
+                    tlo.signal_values[tlo.n_signal] = s.target;
+                    ++tlo.n_signal;
+                }
+            }
+            if (tlo.dropped != 0) {
+                static std::atomic<uint32_t> s_tl_cap_logs{0};
+                if (s_tl_cap_logs.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    CYP_LOGW(kTag, "Timeline semaphore ops capped at %u per command buffer: %u shared-event "
+                             "waits/signals of this command buffer keep the CPU-only machinery", kMaxTl,
+                             tlo.dropped);
+                }
+            }
+        }
+    }
+    // One VkSubmitInfo per entry, each with its own waits and signals (binary semaphores first, then the
+    // entry's timeline ops). The combined arrays live in `sem_arrays` until the vkQueueSubmit below returns,
+    // as do the VkTimelineSemaphoreSubmitInfo chains they point at; the command buffers point into the
+    // entries, which live in `batch` for the whole call.
+    struct EntrySemArrays {
+        std::vector<VkSemaphore> wait_sems;
+        std::vector<VkPipelineStageFlags> wait_stages;
+        std::vector<uint64_t> wait_values;
+        std::vector<VkSemaphore> signal_sems;
+        std::vector<uint64_t> signal_values;
+        VkTimelineSemaphoreSubmitInfo tl{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    };
+    std::vector<EntrySemArrays> sem_arrays(batch.size());
+    std::vector<VkSubmitInfo> infos;
+    infos.reserve(batch.size());
+    for (size_t bi = 0; bi < batch.size(); ++bi) {
+        SubmitBatchEntry& e = batch[bi];
+        EntrySemArrays& sa = sem_arrays[bi];
+        const EntryTimelineOps& tlo = tl_ops[bi];
+        sa.wait_sems.reserve(e.n_wait + tlo.n_wait);
+        sa.wait_stages.reserve(e.n_wait + tlo.n_wait);
+        sa.wait_values.reserve(e.n_wait + tlo.n_wait);
+        for (uint32_t i = 0; i < e.n_wait; ++i) {
+            sa.wait_sems.push_back(e.wait_sems[i]);
+            sa.wait_stages.push_back(e.wait_stages[i]);
+            sa.wait_values.push_back(0);  // binary semaphore: value ignored
+        }
+        for (uint32_t i = 0; i < tlo.n_wait; ++i) {
+            sa.wait_sems.push_back(tlo.wait_sems[i]);
+            sa.wait_stages.push_back(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+            sa.wait_values.push_back(tlo.wait_values[i]);
+        }
+        sa.signal_sems.reserve(e.n_signal + tlo.n_signal);
+        sa.signal_values.reserve(e.n_signal + tlo.n_signal);
+        for (uint32_t i = 0; i < e.n_signal; ++i) {
+            sa.signal_sems.push_back(e.signal_sems[i]);
+            sa.signal_values.push_back(0);  // binary semaphore: value ignored
+        }
+        for (uint32_t i = 0; i < tlo.n_signal; ++i) {
+            sa.signal_sems.push_back(tlo.signal_sems[i]);
+            sa.signal_values.push_back(tlo.signal_values[i]);
+        }
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.waitSemaphoreCount = static_cast<uint32_t>(sa.wait_sems.size());
+        si.pWaitSemaphores = sa.wait_sems.empty() ? nullptr : sa.wait_sems.data();
+        si.pWaitDstStageMask = sa.wait_stages.empty() ? nullptr : sa.wait_stages.data();
+        si.commandBufferCount = static_cast<uint32_t>(e.cmds.size());
+        si.pCommandBuffers = e.cmds.data();
+        si.signalSemaphoreCount = static_cast<uint32_t>(sa.signal_sems.size());
+        si.pSignalSemaphores = sa.signal_sems.empty() ? nullptr : sa.signal_sems.data();
+        if (tlo.n_wait != 0 || tlo.n_signal != 0) {
+            sa.tl.waitSemaphoreValueCount = static_cast<uint32_t>(sa.wait_values.size());
+            sa.tl.pWaitSemaphoreValues = sa.wait_values.data();
+            sa.tl.signalSemaphoreValueCount = static_cast<uint32_t>(sa.signal_values.size());
+            sa.tl.pSignalSemaphoreValues = sa.signal_values.data();
+            si.pNext = &sa.tl;
+        }
+        infos.push_back(si);
+    }
+    // The batch fence: the last non-null fence in batch order (see the header comment).
+    VkFence batch_fence = VK_NULL_HANDLE;
+    size_t fence_owner = batch.size();  // none
+    for (size_t i = batch.size(); i-- > 0;) {
+        if (batch[i].fence != VK_NULL_HANDLE) {
+            batch_fence = batch[i].fence;
+            fence_owner = i;
+            break;
+        }
+    }
     VkResult sub_res = VK_SUCCESS;
+    // The batched submit below is one vkQueueSubmit call (worker 5); the MTLSharedEvent timeline ops ride on
+    // it through each entry's VkTimelineSemaphoreSubmitInfo pNext (built above), not through vkQueueSubmit2.
     const int64_t qlock_t0 = mono_now_ns();
-    std::unique_lock qlock(g_vk->queue_mutex());  // the submits below; released before the failure handling
+    std::unique_lock qlock(g_vk->queue_mutex());  // the submit below; released before the failure handling
     if (const uint64_t qw = static_cast<uint64_t>(mono_now_ns() - qlock_t0); qw > 50'000) {
         g_stat_qlock_waits.fetch_add(1, std::memory_order_relaxed);
         g_stat_qlock_wait_ns.fetch_add(qw, std::memory_order_relaxed);
@@ -376,76 +575,23 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
         while (qw > mx && !g_stat_qlock_wait_max_ns.compare_exchange_weak(mx, qw, std::memory_order_relaxed)) {
         }
     }
-    if (!owned.prior_cmds.empty()) {
-        for (VkCommandBuffer pcmd : owned.prior_cmds) {
-            VkSubmitInfo psi{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-            if (acquire_pending) {
-                psi.waitSemaphoreCount = 1;
-                psi.pWaitSemaphores = &cb->acquire_sem;
-                psi.pWaitDstStageMask = &wait_stage;
-                acquire_pending = false;
-            }
-            psi.commandBufferCount = 1;
-            psi.pCommandBuffers = &pcmd;
-            sub_res = vkQueueSubmit(g_vk->graphics_queue(), 1, &psi, VK_NULL_HANDLE);
-            if (sub_res != VK_SUCCESS) break;
-        }
-    }
-    if (sub_res == VK_SUCCESS) {
-        // Waits: this frame's swapchain image (unless an earlier chunk already waited) and the images of the
-        // generated frames; signals: one semaphore per present (a present consumes the one it waits on).
-        VkSemaphore wait_sems[1 + fg_present::kMaxGen];
-        VkPipelineStageFlags wait_stages[1 + fg_present::kMaxGen];
-        uint32_t n_wait = 0;
-        if (acquire_pending) {
-            wait_sems[n_wait] = cb->acquire_sem;
-            wait_stages[n_wait++] = wait_stage;
-        }
-        VkSemaphore signal_sems[1 + fg_present::kMaxGen];
-        uint32_t n_signal = 0;
-        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.commandBufferCount = 1;
-        si.pCommandBuffers = &cb->cmd;
-        if (cb->pending_present) {
-            if (cb->render_done_sem == VK_NULL_HANDLE) {
-                cb->render_done_sem = new_done;
-                new_done = VK_NULL_HANDLE;
-            }
-            signal_sems[n_signal++] = cb->render_done_sem;
-        }
-        for (uint32_t g = 0; g < fg_frame.count; ++g) {
-            wait_sems[n_wait] = fg_frame.acquire_sem[g];
-            wait_stages[n_wait++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            fg_frame.done_sem[g] = new_gen[g];
-            new_gen[g] = VK_NULL_HANDLE;
-            signal_sems[n_signal++] = fg_frame.done_sem[g];
-        }
-        si.waitSemaphoreCount = n_wait;
-        si.pWaitSemaphores = n_wait ? wait_sems : nullptr;
-        si.pWaitDstStageMask = n_wait ? wait_stages : nullptr;
-        si.signalSemaphoreCount = n_signal;
-        si.pSignalSemaphores = n_signal ? signal_sems : nullptr;
-        sub_res = vkQueueSubmit(g_vk->graphics_queue(), 1, &si, cb->fence);
-    }
+    sub_res = vkQueueSubmit(g_vk->graphics_queue(), static_cast<uint32_t>(infos.size()), infos.data(), batch_fence);
     qlock.unlock();
-    cb->queued_ns = mono_now_ns();
-    {
-        std::vector<VkSemaphore> unused;  // never signalled: reusable
-        if (new_done != VK_NULL_HANDLE) unused.push_back(new_done);
-        for (uint32_t g = 0; g < fg_frame.count; ++g) {
-            if (new_gen[g] != VK_NULL_HANDLE) unused.push_back(new_gen[g]);
-        }
-        if (!unused.empty()) recycle_semaphores(g_vk->device(), unused);
-    }
+    const int64_t queued_ns = mono_now_ns();
+    for (SubmitBatchEntry& e : batch) e.cb->queued_ns = queued_ns;
+    g_stat_submit_batches.fetch_add(1, std::memory_order_relaxed);
+    g_stat_submit_batched.fetch_add(batch.size(), std::memory_order_relaxed);
     if (sub_res != VK_SUCCESS) {
         g_submit_failed.store(true, std::memory_order_release);  // before enqueue_completion below (R6)
         static std::atomic<uint64_t> s_submit_fail{0};
         uint64_t nfail = s_submit_fail.fetch_add(1, std::memory_order_relaxed) + 1;
         if (nfail == 1) {
-            CYP_LOGE(kTag, "vkQueueSubmit failed: %d%s at frame %llu (pipelines created=%llu). A GPU fault in an "
-                     "EARLIER submission is the usual cause; nothing will render from here on.",
+            CYP_LOGE(kTag, "vkQueueSubmit failed: %d%s at frame %llu (batch of %zu command buffers, pipelines "
+                     "created=%llu). A GPU fault in an EARLIER submission is the usual cause; nothing will render "
+                     "from here on.",
                      static_cast<int>(sub_res), sub_res == VK_ERROR_DEVICE_LOST ? " (DEVICE_LOST)" : "",
                      static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)),
+                     batch.size(),
                      static_cast<unsigned long long>(g_pipelines_created.load(std::memory_order_relaxed)));
             dump_recent_submits();
             dump_breadcrumbs();
@@ -494,65 +640,154 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                 _exit(75);
             }
         } else if ((nfail & (nfail - 1)) == 0) {
-            CYP_LOGW(kTag, "vkQueueSubmit failed: %d (x%llu)", static_cast<int>(sub_res),
-                     static_cast<unsigned long long>(nfail));
+            CYP_LOGW(kTag, "vkQueueSubmit failed: %d (x%llu)",
+                     static_cast<int>(sub_res), static_cast<unsigned long long>(nfail));
         }
     }
-    if (cb->pending_present) {
-        pp.active = true;
-        pp.image_index = cb->pending_present->image_index;
-        pp.swap_gen = cb->pending_present->swap_gen;
-        pp.wait_sem = cb->render_done_sem;
-        pp.submit_seq = cb->submit_seq;
-        {
-            // The command buffer still keeps its events alive here (CbSyncInfo::keep, until it completed); the gate
-            // takes its own references, because the values may come after the completion.
-            std::lock_guard lock(g_cbsync_mtx);
-            auto it = g_cbsync.find(cb);
-            if (it != g_cbsync.end()) pp.gate = it->second.gate;
+    {
+        std::vector<VkFence> spare;  // never submitted: reset and reuse (on failure too: they never reached the driver)
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (i != fence_owner && batch[i].fence != VK_NULL_HANDLE) spare.push_back(batch[i].fence);
         }
-        present_gate::retain(pp.gate);
-        // A failed submit signals nothing: its generated frames are not presented (the device is lost anyway).
-        if (sub_res == VK_SUCCESS) {
-            pp.gen_count = fg_frame.count;
-            for (uint32_t g = 0; g < fg_frame.count; ++g) {
-                pp.gen_image[g] = fg_frame.image_index[g];
-                pp.gen_sem[g] = fg_frame.done_sem[g];
-            }
+        recycle_fences(g_vk->device(), spare);
+    }
+    for (size_t i = 0; i < batch.size(); ++i) {
+        SubmitBatchEntry& e = batch[i];
+        CypMTLCommandBuffer* cb = e.cb;
+        // The acquire semaphores of the generated frames go with this submission; their render-done semaphores are
+        // retired after their presents (present_after_commit), or here when nothing will present them.
+        const bool gen_presented = sub_res == VK_SUCCESS && e.presents;
+        for (uint32_t g = 0; g < e.fg_frame.count; ++g) {
+            RetiredCmdBatch sems;
+            sems.acquire_sem = e.fg_frame.acquire_sem[g];
+            sems.acquire_reusable = sub_res == VK_SUCCESS;  // waited on by this submission (R6)
+            if (!gen_presented) sems.render_done_sem = e.fg_frame.done_sem[g];
+            sems.seq = cb->submit_seq;
+            retire_cmd_batch(std::move(sems));
         }
+        // A failed submit never signals the fence: complete the command buffer without waiting on it.
+        enqueue_completion(cb, sub_res == VK_SUCCESS ? batch_fence : VK_NULL_HANDLE, batch_id);
+        RetiredCmdBatch retired;
+        retired.cmd = e.cmds.empty() ? VK_NULL_HANDLE : e.cmds.back();
+        retired.acquire_sem = e.acquire_sem;
+        retired.acquire_reusable = sub_res == VK_SUCCESS;  // waited on by this submission or its first chunk (R6)
+        // The present's wait semaphore is retired by present_after_commit once vkQueuePresentKHR was called: the fence
+        // can signal (and reap_completed_cmds run on another thread) before that.
+        retired.render_done_sem = e.presents ? VK_NULL_HANDLE : e.render_done_sem;
+        retired.fence = (i == fence_owner) ? e.fence : VK_NULL_HANDLE;
+        retired.seq = cb->submit_seq;
+        retired.rps = std::move(e.owned.rps);
+        retired.fbs = std::move(e.owned.fbs);
+        retired.pool = e.owned.pool;
+        if (e.cmds.size() > 1) retired.prior_cmds.assign(e.cmds.begin(), e.cmds.end() - 1);
+        retired.secondaries = std::move(e.owned.secondaries);
+        retire_cmd_batch(std::move(retired));
+        objc::release_object(cb);  // the enqueue-time retain (enqueue_completion holds its own now; last use of cb)
+    }
+    return sub_res;
+}
+
+// The rest of the g_submit_mtx section of a commit whose recording has ended (vkEndCommandBuffer done).
+// 0.1.303: the submission itself is deferred into the submit batch (submit_batch_flush_locked, above): this function
+// only queues the entry, and flushes when the entry presents, signals a shared event, or fills the batch. The
+// completion hand-over, retirement and the present then happen in the flush, in submission order. A pending batch
+// never holds a presenting entry (a presenting commit flushes here, synchronously), so `pp` is filled here, from
+// this entry's own data, only when this commit flushed.
+void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::Frame& fg_frame)
+    CYP_REQUIRES(g_submit_mtx) {
+    {
+        std::lock_guard init_lock(g_init_mtx);
+        flush_init_locked(cb->submit_seq);  // texture init/uploads recorded since the last commit go first in queue order
+    }
+    // The buffer's earlier chunks, pool and parallel sub-encoders (recording of `cb` has ended: nothing adds to them).
+    CmdOwnedHandles owned = take_cmd_handles(cb);
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    trace_submit(cb, g_present_count.load(std::memory_order_relaxed));
+    gpu_timing_note_submit(cb->submit_seq);
+    // The semaphores the main submission signals, taken before the queue lock (R6: from the free list when it has one).
+    VkSemaphore new_done = VK_NULL_HANDLE;
+    VkSemaphore new_gen[fg_present::kMaxGen]{};
+    if (cb->pending_present && cb->render_done_sem == VK_NULL_HANDLE) new_done = acquire_semaphore(g_vk->device());
+    for (uint32_t g = 0; g < fg_frame.count; ++g) new_gen[g] = acquire_semaphore(g_vk->device());
+    if (cb->pending_present && cb->render_done_sem == VK_NULL_HANDLE) {
+        cb->render_done_sem = new_done;
+        new_done = VK_NULL_HANDLE;
     }
     for (uint32_t g = 0; g < fg_frame.count; ++g) {
-        // The acquire semaphores of the generated frames go with this submission; their render-done semaphores
-        // are retired after their presents (present_after_commit), or here when nothing will present them.
-        RetiredCmdBatch sems;
-        sems.acquire_sem = fg_frame.acquire_sem[g];
-        sems.acquire_reusable = sub_res == VK_SUCCESS;  // waited on by this submission (R6)
-        if (pp.gen_count == 0) sems.render_done_sem = fg_frame.done_sem[g];
-        sems.seq = cb->submit_seq;
-        retire_cmd_batch(std::move(sems));
+        fg_frame.done_sem[g] = new_gen[g];
+        new_gen[g] = VK_NULL_HANDLE;
     }
-    // A failed submit never signals the fence: complete the command buffer without waiting on it.
-    enqueue_completion(cb, sub_res == VK_SUCCESS ? cb->fence : VK_NULL_HANDLE);
-    RetiredCmdBatch retired;
-    retired.cmd = cb->cmd;
-    retired.acquire_sem = cb->acquire_sem;
-    retired.acquire_reusable = sub_res == VK_SUCCESS;  // waited on by this submission or its first chunk (R6)
-    // The present's wait semaphore is retired by present_after_commit once vkQueuePresentKHR was called: the fence
-    // can signal (and reap_completed_cmds run on another thread) before that.
-    retired.render_done_sem = pp.active ? VK_NULL_HANDLE : cb->render_done_sem;
-    retired.fence = cb->fence;
-    retired.seq = cb->submit_seq;
-    retired.rps = std::move(owned.rps);
-    retired.fbs = std::move(owned.fbs);
-    retired.pool = owned.pool;
-    retired.prior_cmds = std::move(owned.prior_cmds);
-    retired.secondaries = std::move(owned.secondaries);
+    if (new_done != VK_NULL_HANDLE) {  // already had a render-done semaphore: never signalled, reusable
+        std::vector<VkSemaphore> unused{new_done};
+        recycle_semaphores(g_vk->device(), unused);
+    }
+    // The present's gate (CbSyncInfo::keep, until the command buffer completed): read before the flush moves the
+    // entry to the completion thread; the gate takes its own references, because the values may come after it.
+    // (Empty for a non-presenting commit: retain is then a no-op.)
+    PresentGate gate;
+    if (cb->pending_present) {
+        std::lock_guard lock(g_cbsync_mtx);
+        auto it = g_cbsync.find(cb);
+        if (it != g_cbsync.end()) gate = it->second.gate;
+    }
+    present_gate::retain(gate);
+    SubmitBatchEntry e;
+    e.cb = cb;
+    e.cmds = std::move(owned.prior_cmds);
+    e.cmds.push_back(cb->cmd);
+    if (cb->acquire_sem != VK_NULL_HANDLE) {
+        e.wait_sems[e.n_wait] = cb->acquire_sem;
+        e.wait_stages[e.n_wait++] = wait_stage;
+    }
+    for (uint32_t g = 0; g < fg_frame.count; ++g) {
+        e.wait_sems[e.n_wait] = fg_frame.acquire_sem[g];
+        e.wait_stages[e.n_wait++] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    }
+    if (cb->pending_present) e.signal_sems[e.n_signal++] = cb->render_done_sem;
+    for (uint32_t g = 0; g < fg_frame.count; ++g) e.signal_sems[e.n_signal++] = fg_frame.done_sem[g];
+    e.fence = cb->fence;
+    e.acquire_sem = cb->acquire_sem;
+    e.render_done_sem = cb->render_done_sem;
+    e.fg_frame = fg_frame;
+    e.owned = std::move(owned);
+    e.presents = cb->pending_present != nullptr;
+    // The command buffer is handed to the completion thread only at the flush: retain it until then (the flush
+    // releases this after enqueue_completion took its own reference).
+    objc::retain_object(cb);
     cb->cmd = VK_NULL_HANDLE;
-    cb->pool = VK_NULL_HANDLE;  // owned by the retired batch now
+    cb->pool = VK_NULL_HANDLE;  // owned by the entry now
     cb->acquire_sem = VK_NULL_HANDLE;
     cb->render_done_sem = VK_NULL_HANDLE;
     cb->fence = VK_NULL_HANDLE;
-    retire_cmd_batch(std::move(retired));
+    // A shared-event signal in this command buffer must reach the CPU promptly: a later wait for its value (or a
+    // listener) can only fire once the completion thread applied it, which needs the submission on the queue.
+    bool has_signals = false;
+    {
+        std::lock_guard slock(g_cbsync_mtx);
+        auto it = g_cbsync.find(cb);
+        has_signals = it != g_cbsync.end() && !it->second.signals.empty();
+    }
+    const bool flush_now = e.presents || has_signals || g_submit_batch.size() + 1 >= kSubmitBatchCap;
+    const VkSemaphore done_sem = e.render_done_sem;
+    const bool presents = e.presents;
+    g_submit_batch.push_back(std::move(e));
+    if (!flush_now) return;
+    const VkResult sub_res = submit_batch_flush_locked();
+    if (!presents) return;
+    pp.active = true;
+    pp.image_index = cb->pending_present->image_index;
+    pp.swap_gen = cb->pending_present->swap_gen;
+    pp.wait_sem = done_sem;
+    pp.submit_seq = cb->submit_seq;
+    pp.gate = gate;
+    // A failed submit signals nothing: its generated frames are not presented (the device is lost anyway).
+    if (sub_res == VK_SUCCESS) {
+        pp.gen_count = fg_frame.count;
+        for (uint32_t g = 0; g < fg_frame.count; ++g) {
+            pp.gen_image[g] = fg_frame.image_index[g];
+            pp.gen_sem[g] = fg_frame.done_sem[g];
+        }
+    }
 }
 
 // One vkQueuePresentKHR: swapchain image `image_index` (acquired from swapchain generation `swap_gen`) after
@@ -564,14 +799,17 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
 // The pacer of the game's frame generation measured 8-11 ms on average inside that call (0.1.155, log 005644) with
 // the GPU work of the frame already finished, all of it holding the queue lock. The semaphore, signalled and never
 // waited, is still retired: it is destroyed (never reused) once the submission completed.
+// `desired_present_ns`: VK_GOOGLE_display_timing target time (CLOCK_MONOTONIC ns) for this present, or 0
+// for no desired time. Only FG-paced presents pass one; a desired time in the past means "at the next
+// opportunity", so a slot the pacer was cut short of is passed as 0, never as a stale target.
 bool present_image_now(uint32_t image_index, uint64_t swap_gen, VkSemaphore wait_sem, uint64_t submit_seq,
-                       bool gpu_done = false) {
+                       bool gpu_done = false, int64_t desired_present_ns = 0) {
     bool ok = false;
     {
         std::lock_guard slock(g_swapchain_op_mtx);  // against an acquire on another thread (frame generation)
         std::lock_guard qlock(g_vk->queue_mutex());
         if (swap_gen == g_swapchain_gen.load(std::memory_order_relaxed)) {
-            ok = g_vk->present(image_index, gpu_done ? VK_NULL_HANDLE : wait_sem);
+            ok = g_vk->present(image_index, gpu_done ? VK_NULL_HANDLE : wait_sem, nullptr, desired_present_ns);
         } else {
             static std::atomic<uint32_t> s_stale{0};
             if (s_stale.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -630,6 +868,15 @@ bool wait_gpu(uint64_t seq, int64_t max_ns) {
 }
 
 uint64_t g_shortened CYP_GUARDED_BY(g_mtx) = 0;
+// Presents that went out with a VK_GOOGLE_display_timing desired time (FG-paced only; counted for the log).
+uint64_t g_desired CYP_GUARDED_BY(g_mtx) = 0;
+
+// A present went out with a desired time attached (call sites: present_paced and the LSFG branch below).
+void note_desired() {
+    std::lock_guard lk(g_mtx);
+    ++g_desired;
+}
+
 // Intervals split by the present that ends them (generated / real frame of the pair), and how many of all intervals
 // lie outside 0.6-1.4 steps: the evenness the eye sees while the camera turns.
 double g_iv_sum_ms[2] CYP_GUARDED_BY(g_mtx) = {0.0, 0.0}, g_iv_min_ms[2] CYP_GUARDED_BY(g_mtx) = {0.0, 0.0};
@@ -697,7 +944,7 @@ void note_present(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t slot
              "| commit to present avg %.1f max %.1f ms | step shortened to catch up %llu, sent at once (two game frames "
              "behind) %llu | before the generated frame avg %.1f min %.1f max %.1f ms, before the real one avg %.1f min "
              "%.1f max %.1f ms, outside 0.6-1.4 steps %llu of %llu | game time step avg %.1f ms | presents beyond the pair %llu, "
-             "encodes without a present %llu",
+             "encodes without a present %llu | desired time on %llu presents",
              win_s, static_cast<unsigned long long>(g_presents), static_cast<double>(g_presents) / win_s,
              static_cast<double>(game_fg::period_ns()) / 1e6, static_cast<double>(g_step_ns) / 1e6,
              g_intervals ? g_interval_sum_ms / static_cast<double>(g_intervals) : 0.0, g_interval_min_ms,
@@ -710,14 +957,15 @@ void note_present(int64_t commit, int64_t gpu_ns, bool gpu_timeout, int64_t slot
              g_iv_n[1] ? g_iv_sum_ms[1] / static_cast<double>(g_iv_n[1]) : 0.0, g_iv_min_ms[1], g_iv_max_ms[1],
              static_cast<unsigned long long>(g_uneven), static_cast<unsigned long long>(g_intervals), dt_avg_ms,
              static_cast<unsigned long long>(game_fg::g_extra_presents.exchange(0, std::memory_order_relaxed)),
-             static_cast<unsigned long long>(game_fg::g_unpresented.exchange(0, std::memory_order_relaxed)));
+             static_cast<unsigned long long>(game_fg::g_unpresented.exchange(0, std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_desired));
     g_win_start_ns = at;
     for (int k = 0; k < 2; ++k) {
         g_iv_sum_ms[k] = g_iv_min_ms[k] = g_iv_max_ms[k] = 0.0;
         g_iv_n[k] = 0;
     }
     g_uneven = 0;
-    g_presents = g_intervals = g_bunched = g_backlog = g_slot_waits = g_gpu_timeouts = g_shortened = 0;
+    g_presents = g_intervals = g_bunched = g_backlog = g_slot_waits = g_gpu_timeouts = g_shortened = g_desired = 0;
     g_interval_sum_ms = g_interval_min_ms = g_interval_max_ms = 0.0;
     g_gpu_wait_sum_ms = g_gpu_wait_max_ms = g_slot_wait_sum_ms = g_slot_wait_max_ms = 0.0;
     g_call_sum_ms = g_call_max_ms = g_latency_sum_ms = g_latency_max_ms = 0.0;
@@ -850,6 +1098,9 @@ void thread_main() {
         }
         const Item it = g_items.front();
         g_items.pop_front();
+        // Whether a flush cut the wait for this item's slot short: a present cut short goes out with no
+        // desired time (0 = next opportunity), never with the stale slot time it never reached.
+        const bool cut_short = g_flush;
         g_busy = true;
         lk.unlock();
         if (it.plain) {
@@ -860,7 +1111,12 @@ void thread_main() {
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
             plain_present_stats::note(it.due_ns, gpu_done - it.due_ns, !gpu_ok, at, mono_now_ns() - at);
         } else if (!it.game_fg) {
-            present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq);
+            // LSFG generated presents only: spaced by due_ns at the top of this loop, and the same slot time
+            // is handed to the driver as the desired present time so the image is held until the slot even if
+            // the queue drains early. Plain presents above are untouched (no desired time).
+            const int64_t desired = cut_short ? 0 : it.due_ns;
+            present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/false, desired);
+            if (desired != 0) game_fg_pacing::note_desired();
         } else {
             // The game presents the generated frame (between the previous and the current real frame) first and the
             // real one after it; both go out in that order. (0.1.162-0.1.234 the extrapolation mode reordered the pair
@@ -896,13 +1152,20 @@ CYP_NO_THREAD_SAFETY_ANALYSIS void present_paced(UniqueLock& lk, const Item& it,
     const bool behind = !backlog && g_items.size() >= 2 && done_seq >= g_items[1].submit_seq;
     const int64_t step = behind ? step_ns * 3 / 5 : step_ns;
     const int64_t target = game_fg_pacing::slot(ready, step, backlog, behind, it.step_ns);
+    // Whether a flush cut the wait for the slot short: only a present that actually waited until its slot
+    // carries that slot as the desired present time. A desired time in the past is "next opportunity", so
+    // passing `target` when no wait was needed (target <= ready) is harmless.
+    bool cut_short = false;
     if (target > ready) {
         g_cv.wait_for(lk.std_lock(), std::chrono::nanoseconds(target - ready),
                       []() CYP_NO_THREAD_SAFETY_ANALYSIS { return g_flush; });
+        cut_short = g_flush;
     }
     lk.unlock();
     const int64_t at = mono_now_ns();
-    present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
+    const int64_t desired = cut_short ? 0 : target;
+    present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok, desired);
+    if (desired != 0) game_fg_pacing::note_desired();
     const int64_t done = mono_now_ns();
     game_fg_pacing::note_present(it.due_ns, ready - t0, !gpu_ok, at - ready, at, done - at, it.fg_gen);
     if (it.frame) game_fg::note_shown(it.frame, it.fg_gen, at);

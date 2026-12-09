@@ -100,11 +100,12 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
     }
     // Experimental: resources the game makes from an MTLHeap are placed in the heap's memory blocks; the word
     // "alias" also makes makeAliasable give their memory back to the heap. Without the file each heap resource gets
-    // its own allocation, as up to 0.1.176.
+    // its own allocation, as up to 0.1.176 — unless the low-memory default applies (configure_metal: placement on
+    // below 10 GiB of game memory, aliasing still off). The word "off" in the file turns even that default off.
     if (const std::string p = marker("cyport_heap_placement"); file_exists(p)) {
         const auto words = read_words(p, 256);
         if (has_word(words, "off")) {
-            // Since 0.1.287 placement + aliasing is the default below 10 GiB of game memory (configure_metal).
+            // Placement is the default below 10 GiB of game memory (configure_metal); "off" turns it off.
             m.heap_placement_off = true;
             CYP_LOGW(kTag, "%s says \"off\": MTLHeap placement stays off even in the low-memory mode", p.c_str());
         } else {
@@ -215,6 +216,47 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         m.no_shader_pretranslate = true;
         CYP_LOGW(kTag, "%s exists: the game's shader caches are not translated ahead of time (shaders are translated "
                  "when the game first asks for them)", p.c_str());
+    }
+    // Mali ray-query opt-in (upstream 0.1.298, ported from Machlator): without this file ray query stays off on
+    // Mali even when requested — on Mali-G720/G615 it created ~100 RT pipelines with zero function handles and
+    // lost the device. Default (no file) is RT off on Mali.
+    if (const std::string p = marker("cyport_mali_rt"); file_exists(p)) {
+        m.mali_rt = true;
+        CYP_LOGW(kTag, "%s exists: ray queries are allowed on Mali (opt-in; upstream 0.1.298 safety gate)", p.c_str());
+    }
+    // Forensic runs on Mali record every draw's buffer arguments (CPU only; Mali has no VK_AMD_buffer_marker), so a
+    // fault address can be traced to the draw that was given the bad pointer. This file turns that off.
+    if (const std::string p = marker("cyport_no_mali_draw_records"); file_exists(p)) {
+        m.mali_draw_records = false;
+        CYP_LOGW(kTag, "%s exists: no per-draw records on ARM Mali in forensic runs", p.c_str());
+    }
+    // 0.1.306: the same runs record every compute dispatch (shader, groups, bound buffers / texture slots) and
+    // the device reports image GPU addresses, so a fault no draw covers can be traced to the dispatch or image
+    // that held it. These two files turn each half off (the other half still works).
+    if (const std::string p = marker("cyport_no_mali_dispatch_records"); file_exists(p)) {
+        m.mali_dispatch_records = false;
+        CYP_LOGW(kTag, "%s exists: no per-dispatch records on ARM Mali in forensic runs", p.c_str());
+    }
+    if (const std::string p = marker("cyport_no_mali_image_ranges"); file_exists(p)) {
+        m.mali_image_ranges = false;
+        CYP_LOGW(kTag, "%s exists: no image GPU address reporting (VK_EXT_device_address_binding_report) in "
+                 "forensic runs", p.c_str());
+    }
+    // Lossy BC -> ASTC transcode (0.1.308): on by default; these markers turn it off. The transcode is lossy
+    // (nearest-LUT encoder), so the markers are the backstop if a texture looks wrong.
+    if (const std::string p = marker("cyport_no_astc_transcode"); file_exists(p)) {
+        m.astc_transcode = false;
+        CYP_LOGW(kTag, "%s exists: the lossy BC -> ASTC transcode is off; BC textures use the exact GPU decode",
+                 p.c_str());
+    }
+    const char* astc_fmt_names[4] = {"bc1", "bc2", "bc3", "bc7"};
+    bool* astc_fmt_flags[4] = {&m.astc_bc1, &m.astc_bc2, &m.astc_bc3, &m.astc_bc7};
+    for (int i = 0; i < 4; ++i) {
+        if (const std::string p = marker((std::string("cyport_no_astc_") + astc_fmt_names[i]).c_str()); file_exists(p)) {
+            *astc_fmt_flags[i] = false;
+            CYP_LOGW(kTag, "%s exists: %s textures are not transcoded to ASTC (they use the exact GPU decode)",
+                     p.c_str(), astc_fmt_names[i]);
+        }
     }
 
     if (!log_dir.empty()) {

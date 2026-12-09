@@ -88,6 +88,8 @@ VkFormat srgb_to_unorm(VkFormat f) {
         case VK_FORMAT_BC2_SRGB_BLOCK: return VK_FORMAT_BC2_UNORM_BLOCK;
         case VK_FORMAT_BC3_SRGB_BLOCK: return VK_FORMAT_BC3_UNORM_BLOCK;
         case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_BC7_UNORM_BLOCK;
+        // 0.1.308: the ASTC formats transcoded BC textures are created in.
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
         default: return f;
     }
 }
@@ -100,6 +102,9 @@ VkFormat srgb_twin(VkFormat f) {
         case VK_FORMAT_BC2_UNORM_BLOCK: return VK_FORMAT_BC2_SRGB_BLOCK;
         case VK_FORMAT_BC3_UNORM_BLOCK: return VK_FORMAT_BC3_SRGB_BLOCK;
         case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_BC7_SRGB_BLOCK;
+        // 0.1.308: the ASTC formats transcoded BC textures are created in (the SRGB twin is reached
+        // through srgb_to_unorm's default branch).
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: return VK_FORMAT_ASTC_4x4_SRGB_BLOCK;
         default: return srgb_to_unorm(f);
     }
 }
@@ -188,6 +193,14 @@ constexpr const char* kBarrierSiteNames[kBarSiteCount] = {"dispatch c->c", "disp
 static_assert(kBarSiteCount == kHotBarrierSites, "HotStat barrier range must match BarrierSite");
 inline void count_barrier(BarrierSite s) { hot_add(kHotBarrier0 + static_cast<uint32_t>(s)); }
 
+// Forward declarations (0.1.303 TBDR): defined in the section after cmd_transition_image.
+inline void cmd_memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                               VkAccessFlags src_access, VkAccessFlags dst_access);
+inline void cmd_image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, uint32_t mips,
+                              uint32_t layers, VkImageLayout old_layout, VkImageLayout new_layout,
+                              VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                              VkAccessFlags src_access, VkAccessFlags dst_access);
+
 void cmd_transition_image(
     VkCommandBuffer cmd,
     VkImage img,
@@ -197,50 +210,213 @@ void cmd_transition_image(
     VkImageLayout old_layout,
     VkImageLayout new_layout) {
     if (cmd == VK_NULL_HANDLE || img == VK_NULL_HANDLE || old_layout == new_layout) return;
-    VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    bar.oldLayout = old_layout;
-    bar.newLayout = new_layout;
-    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    bar.image = img;
-    bar.subresourceRange = {aspect, 0, std::max(1u, mips), 0, std::max(1u, layers)};
+    // 0.1.303 TBDR: only the access masks are computed here now; the barrier itself is emitted by
+    // cmd_image_barrier below (sync2 or legacy with the same masks).
+    VkAccessFlags src_access = 0, dst_access = 0;
 
     VkPipelineStageFlags src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     VkPipelineStageFlags dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        src_access = VK_ACCESS_TRANSFER_WRITE_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        src_access = VK_ACCESS_TRANSFER_READ_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        src_access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         src_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        src_access = VK_ACCESS_SHADER_READ_BIT;
     } else if (old_layout == VK_IMAGE_LAYOUT_GENERAL) {
         src_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        src_access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_WRITE_BIT;
     }
     if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        bar.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        dst_access = VK_ACCESS_TRANSFER_WRITE_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        dst_access = VK_ACCESS_TRANSFER_READ_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         dst_stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        dst_access = VK_ACCESS_SHADER_READ_BIT;
     } else if (new_layout == VK_IMAGE_LAYOUT_GENERAL) {
         dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+        dst_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     }
-    vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &bar);
+    // 0.1.303 TBDR: the layout-derived masks above are already narrow, so the barrier goes through
+    // cmd_image_barrier (vkCmdPipelineBarrier2 when synchronization2 is enabled, else the legacy call
+    // with the same masks).
+    cmd_image_barrier(cmd, img, aspect, std::max(1u, mips), std::max(1u, layers), old_layout, new_layout, src_stage,
+                      dst_stage, src_access, dst_access);
     count_barrier(kBarImageLayout);
+}
+
+// --- 0.1.303 TBDR: synchronization2 barriers, compute dirty set, viewport/scissor cache -----------------
+// vkCmdPipelineBarrier2 is only called when the device was created with the synchronization2 feature
+// (VkContext enables it whenever the device offers it) and the entry point resolved; otherwise the
+// legacy vkCmdPipelineBarrier with the same masks. The two are semantically identical for the same
+// masks — the classic stage/access bits have the same values in VkPipelineStageFlags(2) and
+// VkAccessFlags(2) — so this is an API translation, not a narrowing. Only sites whose masks are
+// already narrow use it (the dispatch prologue below, cmd_transition_image above); barriers whose
+// destination is genuinely "everything that follows" (cenc_finish_dispatch, flush_compute_writes_locked
+// with blit copies pending, the chunk-start barrier, the first blit copy of a run) keep the legacy
+// call, because narrowing their destination would need an audit of every consumer (including the
+// acceleration-structure builds that flush_compute_writes_locked orders).
+inline void cmd_memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                               VkAccessFlags src_access, VkAccessFlags dst_access) {
+    if (cmd == VK_NULL_HANDLE) return;
+    if (g_vk && g_vk->has_synchronization2() && vkCmdPipelineBarrier2) {
+        VkMemoryBarrier2 mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        mb2.srcStageMask = static_cast<VkPipelineStageFlags2>(src_stage);
+        mb2.dstStageMask = static_cast<VkPipelineStageFlags2>(dst_stage);
+        mb2.srcAccessMask = static_cast<VkAccessFlags2>(src_access);
+        mb2.dstAccessMask = static_cast<VkAccessFlags2>(dst_access);
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1;
+        di.pMemoryBarriers = &mb2;
+        vkCmdPipelineBarrier2(cmd, &di);
+    } else {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = src_access;
+        mb.dstAccessMask = dst_access;
+        vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, nullptr, 0, nullptr);
+    }
+}
+inline void cmd_image_barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect, uint32_t mips,
+                              uint32_t layers, VkImageLayout old_layout, VkImageLayout new_layout,
+                              VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                              VkAccessFlags src_access, VkAccessFlags dst_access) {
+    if (cmd == VK_NULL_HANDLE || img == VK_NULL_HANDLE || old_layout == new_layout) return;
+    if (g_vk && g_vk->has_synchronization2() && vkCmdPipelineBarrier2) {
+        VkImageMemoryBarrier2 ib2{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        ib2.srcStageMask = static_cast<VkPipelineStageFlags2>(src_stage);
+        ib2.dstStageMask = static_cast<VkPipelineStageFlags2>(dst_stage);
+        ib2.srcAccessMask = static_cast<VkAccessFlags2>(src_access);
+        ib2.dstAccessMask = static_cast<VkAccessFlags2>(dst_access);
+        ib2.oldLayout = old_layout;
+        ib2.newLayout = new_layout;
+        ib2.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib2.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib2.image = img;
+        ib2.subresourceRange = {aspect, 0, mips, 0, layers};
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.imageMemoryBarrierCount = 1;
+        di.pImageMemoryBarriers = &ib2;
+        vkCmdPipelineBarrier2(cmd, &di);
+    } else {
+        VkImageMemoryBarrier bar{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        bar.srcAccessMask = src_access;
+        bar.dstAccessMask = dst_access;
+        bar.oldLayout = old_layout;
+        bar.newLayout = new_layout;
+        bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bar.image = img;
+        bar.subresourceRange = {aspect, 0, mips, 0, layers};
+        vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &bar);
+    }
+}
+
+// Compute dirty set (CypMTLCommandBuffer::compute_dirty_*): the bound resources of every dispatch
+// recorded into a command buffer since the last barrier that made them visible. A shader's write set
+// is not known, so the whole bound set stands in for it — the same bet the AFBC storage migration
+// already makes for textures (only bound textures migrate). Buffers key on their exact device address
+// and textures on their bindless slot (samplers are read-only and never tracked). Two holes stay open
+// by design and are the reason the skip below is conservative: a shader writing through a device
+// address it loaded from a bound buffer (pointer chasing) instead of binding the target, and the same
+// VkBuffer bound at two different offsets (ranges are not known for dispatches, so an offset-aliased
+// access does not intersect). Both are a missed barrier, so anything outside the enumerated set
+// (indirect dispatches, ray-tracing-linked pipelines, unknown shaders, pending blit copies, an
+// overflowed or empty set) keeps the barrier. Caller holds the recording lock of cb.
+inline void compute_dirty_note_dispatch_locked(CypMTLCommandBuffer* cb, const StageArgs& args) {
+    if (!cb || cb->compute_dirty_all) return;
+    auto add_buf = [&](uint64_t bda) {
+        if (bda == 0 || cb->compute_dirty_all) return;
+        for (uint32_t i = 0; i < cb->compute_dirty_nbufs; ++i) {
+            if (cb->compute_dirty_bufs[i] == bda) return;
+        }
+        if (cb->compute_dirty_nbufs < CypMTLCommandBuffer::kComputeDirtyBufs) {
+            cb->compute_dirty_bufs[cb->compute_dirty_nbufs++] = bda;
+        } else {
+            cb->compute_dirty_all = true;
+        }
+    };
+    auto add_tex = [&](uint32_t slot) {
+        if (slot == 0 || cb->compute_dirty_all) return;
+        for (uint32_t i = 0; i < cb->compute_dirty_ntexs; ++i) {
+            if (cb->compute_dirty_texs[i] == slot) return;
+        }
+        if (cb->compute_dirty_ntexs < CypMTLCommandBuffer::kComputeDirtyTexs) {
+            cb->compute_dirty_texs[cb->compute_dirty_ntexs++] = slot;
+        } else {
+            cb->compute_dirty_all = true;
+        }
+    };
+    for (uint64_t b : args.buffers) add_buf(b);
+    for (uint32_t t : args.textures) add_tex(t);
+}
+// Whether a dispatch with `args` may skip the compute -> compute barrier: true only when pending
+// writes are tracked (a non-empty set) and the dispatch touches none of them. An empty set with
+// compute_finish_pending set means the pending writes came from a dispatch that does not record here
+// (the frame-generation snapshot: it flushes first, then dispatches and sets the flag) — never skip.
+// A skipped barrier is still safe for those untracked writes once a later recorded dispatch has
+// emitted its own barrier: that barrier's destination is the compute stage, so it makes every prior
+// compute write visible to all later compute reads, and the next skip only has to cover the writes
+// recorded since.
+inline bool compute_dirty_can_skip_locked(const CypMTLCommandBuffer* cb, const StageArgs& args) {
+    if (!cb || cb->compute_dirty_all) return false;
+    if (cb->compute_dirty_nbufs == 0 && cb->compute_dirty_ntexs == 0) return false;
+    for (uint64_t b : args.buffers) {
+        if (b == 0) continue;
+        for (uint32_t i = 0; i < cb->compute_dirty_nbufs; ++i) {
+            if (cb->compute_dirty_bufs[i] == b) return false;
+        }
+    }
+    for (uint32_t t : args.textures) {
+        if (t == 0) continue;
+        for (uint32_t i = 0; i < cb->compute_dirty_ntexs; ++i) {
+            if (cb->compute_dirty_texs[i] == t) return false;
+        }
+    }
+    return true;
+}
+inline void compute_dirty_clear_locked(CypMTLCommandBuffer* cb) {
+    if (!cb) return;
+    cb->compute_dirty_nbufs = 0;
+    cb->compute_dirty_ntexs = 0;
+    cb->compute_dirty_all = false;
+}
+
+// Viewport / scissor cache (CypMTLCommandBuffer::vp_valid / sc_valid): emits vkCmdSetViewport /
+// vkCmdSetScissor into cb->cmd only when the value differs from the last one sent to this command
+// buffer, and returns whether a command was recorded (callers only count the call then). The cache
+// is per command buffer, not global: parallel sub-encoders record into their own secondary targets,
+// and a fresh VkCommandBuffer starts with it invalid. Caller holds the recording lock of cb.
+inline bool cb_set_viewport_locked(CypMTLCommandBuffer* cb, const VkViewport& v) {
+    if (!cb || cb->cmd == VK_NULL_HANDLE) return false;
+    if (cb->vp_valid && std::memcmp(&cb->last_vp, &v, sizeof(v)) == 0) return false;
+    vkCmdSetViewport(cb->cmd, 0, 1, &v);
+    cb->last_vp = v;
+    cb->vp_valid = true;
+    return true;
+}
+inline bool cb_set_scissor_locked(CypMTLCommandBuffer* cb, const VkRect2D& r) {
+    if (!cb || cb->cmd == VK_NULL_HANDLE) return false;
+    if (cb->sc_valid && std::memcmp(&cb->last_sc, &r, sizeof(r)) == 0) return false;
+    vkCmdSetScissor(cb->cmd, 0, 1, &r);
+    cb->last_sc = r;
+    cb->sc_valid = true;
+    return true;
+}
+inline void cb_invalidate_vp_sc_locked(CypMTLCommandBuffer* cb) {
+    if (!cb) return;
+    cb->vp_valid = false;
+    cb->sc_valid = false;
 }

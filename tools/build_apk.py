@@ -448,7 +448,30 @@ def main() -> int:
         so_out,
     )
 
-    # 1b. libcyp_lsfg.so: LSFG frame generation (third-party engine + DXBC translator, see android-app/CMakeLists.txt).
+    # 1b. libcyp_vkhook.so: custom Vulkan driver hook (vk_driver_hook.cpp). Linked -z global so that
+    # the private libvulkan copy binds android_load_sphal_library / android_dlopen_ext to it; no libc++.
+    hook_out = WORK / "lib" / "arm64-v8a" / "libcyp_vkhook.so"
+    hook_objs = compile_units(
+        cmake_sources("cyp_vkhook"),
+        common_flags + [
+            "-fno-exceptions",
+            "-fno-rtti",
+            # Only the explicitly visibility("default") hooks are exported into the -z global scope.
+            "-fvisibility=hidden",
+            "-fvisibility-inlines-hidden",
+        ],
+        {},
+        "cyp_vkhook",
+    )
+    link_and_strip(
+        hook_objs,
+        ["-nostdlib++", "-ldl", "-llog", "-Wl,-z,global", "-Wl,--no-undefined"],
+        "libcyp_vkhook.so",
+        version_name,
+        hook_out,
+    )
+
+    # 1c. libcyp_lsfg.so: LSFG frame generation (third-party engine + DXBC translator, see android-app/CMakeLists.txt).
     # A library of its own with its own C++ runtime; libcyport.so opens it with dlopen when the player supplied a
     # Lossless.dll, so a build problem or a missing file here can never keep the game from starting.
     build_lsfg(WORK / "lib" / "arm64-v8a" / "libcyp_lsfg.so", version_name)

@@ -508,6 +508,12 @@ private:
 //     critical sections only move entries in or out; Vulkan objects are created and destroyed after it is dropped.
 //   * g_ctx_pool_mtx: VkContext's one-time command pool (start-up only since the init batch has a pool of its own).
 std::mutex g_submit_mtx;
+
+// Submit batching (0.1.303, metal_runtime_submit_commit.inl): flushes the pending batch of command buffers into one
+// vkQueueSubmit call. Declared here (g_submit_mtx lives here) so the swapchain / wait-idle paths included above the
+// submit code can flush before vkDeviceWaitIdle, which would otherwise miss work not on the queue yet. Returns the
+// batch's vkQueueSubmit result (VK_SUCCESS when the batch was empty).
+VkResult submit_batch_flush_locked() CYP_REQUIRES(g_submit_mtx);
 std::mutex g_init_mtx;
 std::mutex g_cmd_book_mtx;
 std::mutex g_ctx_pool_mtx;

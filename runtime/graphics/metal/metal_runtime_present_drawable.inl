@@ -52,6 +52,7 @@ int64_t game_period_ns(int64_t now);
 std::atomic<uint64_t> g_stat_next_drawable{0}, g_stat_next_drawable_failed{0};
 std::atomic<uint64_t> g_stat_present_plain{0}, g_stat_present_min_duration{0}, g_stat_present_at_time{0};
 std::atomic<uint64_t> g_stat_present_replaced{0};
+std::atomic<uint64_t> g_stat_next_drawable_reused{0};  // 0.1.303 (submit): nextDrawable answered with the previous, still-unused drawable
 std::atomic<uint64_t> g_stat_present_duration_max_us{0};  // largest afterMinimumDuration since the last log line
 
 // set_external_frame_gen_query: whether the game's FSR 3 frame generation presents (two drawables per game frame).
@@ -144,6 +145,32 @@ void pace_next_drawable() {
     }
 }
 
+// 0.1.303 (submit): the last drawable handed out, kept (retained) while nothing has used it, so a second
+// nextDrawable before any use of the first answers with the same drawable instead of a second
+// vkAcquireNextImageKHR (a drawable query, not a present: the first drawable was never rendered into or presented,
+// so the same fresh image of this swapchain generation is the right answer, and no second acquire semaphore is
+// created). Untouched means: never presented, same swapchain generation, and its acquire semaphore never taken by
+// a command buffer (composite: acquire_taken; plain: the texture still holds the pending acquire semaphore — the
+// first command buffer writing the drawable takes it, see the render encoder). nextDrawable comes from one thread,
+// and presentDrawable: only sets the flag; the mutex guards the record itself.
+std::mutex g_reused_drawable_mtx;
+CypCAMetalDrawable* g_last_drawable CYP_GUARDED_BY(g_reused_drawable_mtx) = nullptr;  // retained while recorded
+
+bool drawable_untouched(CypCAMetalDrawable* d) {
+    if (!d || d->presented || d->swap_gen != g_swapchain_gen.load(std::memory_order_relaxed)) return false;
+    if (d->composite) return !d->acquire_taken && d->acquire_sem != VK_NULL_HANDLE;
+    CypMTLTexture* t = d->texture;
+    return t != nullptr && t->pending_acquire_sem != VK_NULL_HANDLE;
+}
+
+void note_drawable_issued(CypCAMetalDrawable* d) {
+    if (!d) return;
+    std::lock_guard lock(g_reused_drawable_mtx);
+    if (g_last_drawable) objc::release_object(g_last_drawable);
+    g_last_drawable = d;
+    objc::retain_object(d);
+}
+
 void* layer_next_drawable(CypCAMetalLayer* l, objc::SEL) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return nullptr;
     apply_surface_changes();
@@ -154,6 +181,22 @@ void* layer_next_drawable(CypCAMetalLayer* l, objc::SEL) {
         if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return nullptr;
     }
     g_stat_next_drawable.fetch_add(1, std::memory_order_relaxed);
+    {
+        // 0.1.303 (submit): the previous drawable was only queried, never used — hand it back instead of acquiring
+        // another image. No acquire, no new semaphore, no pacing (no new frame started); it is still the fresh
+        // image of this swapchain generation, so nothing stale can be presented.
+        std::lock_guard lock(g_reused_drawable_mtx);
+        CypCAMetalDrawable* prev = g_last_drawable;
+        if (prev && drawable_untouched(prev)) {
+            g_stat_next_drawable_reused.fetch_add(1, std::memory_order_relaxed);
+            objc::autorelease_object(prev);
+            return prev;
+        }
+        if (prev) {
+            objc::release_object(prev);
+            g_last_drawable = nullptr;
+        }
+    }
     pace_next_drawable();
     VkSemaphore acq_sem = acquire_semaphore(g_vk->device());  // reused or new (R6)
     uint32_t img_idx = 0;
@@ -167,6 +210,13 @@ void* layer_next_drawable(CypCAMetalLayer* l, objc::SEL) {
         bool remade = false;
         {
             ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            // 0.1.303 (submit): flush the submit batch first: vkDeviceWaitIdle below only waits for work on the
+            // queue, and a batched command buffer that rendered into a swapchain image must be submitted before
+            // the swapchain is destroyed. ExclusiveRec keeps new commits out while this runs.
+            {
+                SubmitLock order;
+                submit_batch_flush_locked();
+            }
             std::lock_guard slock(g_swapchain_op_mtx);
             std::lock_guard qlock(g_vk->queue_mutex());
             // Not when the surface went away meanwhile: OUT_OF_DATE is then the released swapchain (surface_lost), and
@@ -223,6 +273,7 @@ void* layer_next_drawable(CypCAMetalLayer* l, objc::SEL) {
             drw->composite = true;
             drw->swap_image = g_vk->swapchain_images()[img_idx];
             drw->swap_extent = sc_ext;
+            note_drawable_issued(drw);  // 0.1.303 (submit): candidate for the acquire guard's reuse
             return drw;
         }
     }
@@ -241,6 +292,7 @@ void* layer_next_drawable(CypCAMetalLayer* l, objc::SEL) {
     tex->vk_img.height = sc_ext.height;
     tex->vk_img.format = g_vk->swapchain_format();
     drw->texture = tex;
+    note_drawable_issued(drw);  // 0.1.303 (submit): candidate for the acquire guard's reuse
     return drw;
 }
 void* drawable_texture(CypCAMetalDrawable* d, objc::SEL) { return d ? d->texture : nullptr; }

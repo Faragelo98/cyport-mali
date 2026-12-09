@@ -53,7 +53,9 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     jboolean fg_performance,
     jfloat display_hz,
     jint ab_flags,
-    jboolean gpu_breadcrumbs) {
+    jboolean gpu_breadcrumbs,
+    jstring vk_driver_dir,
+    jstring vk_driver_lib) {
     ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
 
     cyport::game::RunnerConfig cfg;
@@ -78,6 +80,8 @@ Java_com_cyport_android_CyPortJni_nativeRunGame(
     cfg.fg_performance = (fg_performance == JNI_TRUE);
     cfg.display_hz = display_hz;
     cfg.ab_flags = static_cast<uint32_t>(ab_flags) & cyport::game::RunnerConfig::kAbKnown;
+    cfg.vk_driver_dir = jstring_to_std(env, vk_driver_dir);
+    cfg.vk_driver_lib = jstring_to_std(env, vk_driver_lib);
 
     int ret = cyport::game::run_cp2077(cfg);
 

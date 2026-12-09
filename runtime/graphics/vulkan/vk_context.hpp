@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -14,6 +15,7 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
+#include "../../core/thread_annotations.hpp"
 #include "vk_dispatch.hpp"
 
 struct ANativeWindow;
@@ -25,6 +27,14 @@ namespace cyport::gfx::vk {
 // (a missing list or a swapped format such as BGRA forces linear, uncompressed images). Includes `f`; empty when
 // `f` is outside the table.
 std::vector<VkFormat> reinterpret_view_formats(VkFormat f);
+
+// Which Vulkan driver VkContext::init loads. Empty driver_lib = the system driver.
+// Set before init() (VkContext::set_driver_config); the launcher passes the directory + HAL
+// file name of an adrenotools-style driver package installed in the app's files (DriverStore).
+struct VkDriverConfig {
+    std::string driver_dir;  // directory holding the custom driver .so and its dependencies
+    std::string driver_lib;  // file name of the custom driver HAL (e.g. libvulkan_panfrost.so)
+};
 
 class GpuAllocator;
 
@@ -38,6 +48,11 @@ struct VkAllocatedBuffer {
     uint64_t suballoc = 0;         // its range in a GpuAllocator block (0: not sub-allocated)
     bool host_mappable = false;    // its memory type is host-visible: map_lazily() can give a host address
     bool lazily_mapped = false;    // `mapped` came from map_lazily()
+    // Dedicated allocation: the memory type / alignment / flags its VkDeviceMemory came with, for the dedicated
+    // recycling cache (recycle_dedicated). Meaningless for placed / sub-allocated buffers (memory == null).
+    uint32_t ded_mem_type = UINT32_MAX;
+    VkDeviceSize ded_align = 0;
+    VkMemoryAllocateFlags ded_flags = 0;
 };
 
 struct VkAllocatedImage {
@@ -53,6 +68,10 @@ struct VkAllocatedImage {
     uint32_t array_layers = 1;
     VkImageLayout current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkDeviceSize alloc_bytes = 0;  // device memory behind it (VkContext's memory statistics)
+    // Dedicated allocation: see VkAllocatedBuffer (recycle_dedicated).
+    uint32_t ded_mem_type = UINT32_MAX;
+    VkDeviceSize ded_align = 0;
+    VkMemoryAllocateFlags ded_flags = 0;
 };
 
 // Placement of a new buffer / image inside a larger allocation the caller owns (Metal heaps: heapmem in
@@ -105,19 +124,36 @@ public:
     // VK_KHR_ray_query. Set before init(). What the driver offers is logged either way; supports_ray_query() says
     // whether the device really got them.
     void set_ray_query_requested(bool on) { ray_query_requested_ = on; }
+    // Mali ray-query opt-in (upstream 0.1.298): without it, ray query stays off on Mali (vendorID 0x13B5)
+    // even when requested. Set before init(), from the cyport_mali_rt marker file.
+    void set_mali_ray_query(bool on) { mali_ray_query_ = on; }
+    // Custom Vulkan driver (launcher "Vulkan driver" setting): the driver package's directory +
+    // HAL file name. Set before init(); empty driver_lib = the system driver. See
+    // vk_driver_loader.hpp: the instance is created on a private libvulkan copy whose HAL is the
+    // custom driver, and a load failure falls back to the system driver with a log line.
+    void set_driver_config(const VkDriverConfig& cfg) { driver_cfg_ = cfg; }
     bool supports_ray_query() const { return has_ray_query_; }
     bool has_load_store_op_none() const { return has_load_store_op_none_; }
+    // 0.1.303 TBDR: VkPhysicalDeviceVulkan13Features::synchronization2, enabled whenever the device
+    // offers it (vkCmdPipelineBarrier2 is only called when this is true).
+    bool has_synchronization2() const { return has_synchronization2_; }
     // minAccelerationStructureScratchOffsetAlignment of the device (1 when ray queries are off).
     uint32_t accel_scratch_alignment() const { return accel_scratch_align_; }
     // Caller holds queue_mutex() (and has checked that `image_idx` belongs to the current swapchain).
-    bool present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result = nullptr);
+    // desired_present_ns: VK_GOOGLE_display_timing target time (CLOCK_MONOTONIC ns) for this present, or 0
+    // for no desired time. Only FG-paced presents pass one; every other present keeps 0.
+    bool present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result = nullptr,
+                 int64_t desired_present_ns = 0);
     // VK_GOOGLE_display_timing is on: presents carry ids and a "Display timing" line reports their times on screen.
     bool has_display_timing() const { return has_display_timing_; }
     // The swapchain's refresh cycle (vkGetRefreshCycleDurationGOOGLE), ns; 0 = unknown.
     int64_t refresh_cycle_ns() const { return refresh_cycle_ns_.load(std::memory_order_relaxed); }
-    // Rebuilds the swapchain on the current surface (after OUT_OF_DATE). Caller guarantees no GPU work
-    // uses the old swapchain images (device idle). width / height: the size the surface was just resized to (the
-    // surface's own report lags behind a resize); 0 = take the size the surface reports.
+    // Rebuilds the swapchain on the current surface (after OUT_OF_DATE). Caller holds queue_mutex() and guarantees
+    // no GPU work uses the old swapchain images; recreate_swapchain() itself drains the queue once more
+    // (vkDeviceWaitIdle), destroys the old swapchain BEFORE creating the new one (never while in flight), and resets
+    // the registered timestamp query pool, so a mid-frame recreate (rotation, resize, OUT_OF_DATE acquire) cannot
+    // hand out images of a swapchain that is still being presented from. width / height: the size the surface was
+    // just resized to (the surface's own report lags behind a resize); 0 = take the size the surface reports.
     bool recreate_swapchain(uint32_t width = 0, uint32_t height = 0);
     // Android surface was destroyed and recreated (app went to background and back): replaces the
     // VkSurfaceKHR and swapchain. Caller guarantees the device is idle.
@@ -155,9 +191,39 @@ public:
 
     // Device memory blocks a MemoryPlacer sub-allocates from (counted as memory_stats().heaps). With buffer device
     // addresses on, blocks carry the device-address flag (buffers placed in them need it).
-    bool allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
-    void* map_block(VkDeviceMemory mem, VkDeviceSize size);  // the whole block; nullptr on failure
-    void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
+    //
+    // Heap slab reserve (0.1.303, heap): a block is usually a slice of a pre-allocated 64 MiB slab of its memory
+    // type, not a vkAllocateMemory of its own. MTLHeap resources used to allocate one block per resource once the
+    // heap ran past its declared size (log 221842: the 600 MiB heap held 7,817 blocks, most of them one small
+    // resource each), and each vkAllocateMemory on a redDispatcher thread cost up to 133 ms. Slabs are made lazily
+    // (first heap use, never at startup), grown one at a time when the reserve runs dry, and drained on trim /
+    // shutdown; the reserve thread (GpuAllocator::tick, cyp-gpu-reserve) tops them up ahead of demand. A block the
+    // slabs cannot serve (bigger than a slab, or an alignment above kHeapSlabAlign) falls back to a vkAllocateMemory
+    // of its own, exactly as before — a slab never fails an allocation the old path would have served. Slices are
+    // 64 KiB aligned and their sizes rounded up to 64 KiB, so every offset in a slab is a multiple of
+    // kHeapSlabAlign and any resource alignment up to that is satisfied by the slice base; the placer still aligns
+    // ranges inside the block, and refuses slab-backed blocks for a larger alignment. `out_base` is the slice's
+    // offset in its VkDeviceMemory (0 for a direct allocation); binds use base + the placer's offset, and the
+    // block's zeroing buffer binds at base. `out_slab` says whether the memory came from a slab.
+    static constexpr VkDeviceSize kHeapSlabSize = 64ULL << 20;
+    static constexpr VkDeviceSize kHeapSlabAlign = 64ULL << 10;
+    static constexpr uint32_t kHeapSlabMaxPerType = 48;  // growth cap per memory type (3 GiB); the fallback covers more
+    bool allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, VkDeviceSize& out_base,
+                        bool& out_slab, VkDeviceSize align);
+    void* map_block(VkDeviceMemory mem, VkDeviceSize size, VkDeviceSize base);  // the whole block; nullptr on failure
+    void free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped, VkDeviceSize base);
+    // The reserve thread's tick (GpuAllocator::tick): top slabs of types already in use up to one free slab each,
+    // and free slabs that stayed fully empty for a while, keeping one spare per type.
+    void heap_slabs_tick();
+    // Memory pressure / shutdown: free every fully empty slab (live slices keep theirs; the device frees them).
+    void drain_heap_slabs();
+    struct HeapSlabStats {
+        uint64_t slabs = 0, slab_bytes = 0, free_bytes = 0;  // slabs held, their bytes, free slices inside them
+        uint64_t carved = 0, carved_bytes = 0;               // blocks served from a slab
+        uint64_t direct = 0, direct_bytes = 0;               // blocks that fell back to their own allocation
+        uint64_t grown = 0, drained = 0;                     // slabs made / freed
+    };
+    HeapSlabStats heap_slab_stats() const;
     VkDeviceSize buffer_image_granularity() const { return buffer_image_granularity_; }
 
     // Device memory sub-allocation (GpuAllocator, docs/runtime-audit.md M1 + M3): buffers and images that no placer
@@ -190,6 +256,21 @@ public:
     bool allocate_pool_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out);
     void free_pool_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped);
     void free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8_t kind);
+    // Dedicated memory recycling (issue 3): a freed dedicated allocation is kept for a later one of the exact same
+    // size, memory type and flags instead of a vkAllocateMemory on the game thread (2-6 ms each while the world
+    // streams in). Bounded — 64 MiB / 32 entries — and drained on trim_memory(); pool blocks (kAllocPool) and heap
+    // blocks never enter it, so it cannot pin the allocator's or heaps' memory. Reuse also requires the new
+    // object's alignment to fit the cached block's. Thread-safe; recycle is a mutex + vector push, so the free path
+    // stays off the game thread's vkFreeMemory as before (overflow goes to queue_free / free_memory).
+    bool reuse_dedicated(VkDeviceSize size, uint32_t mem_type, VkMemoryAllocateFlags flags, VkDeviceSize alignment,
+                         VkDeviceMemory& out);
+    void recycle_dedicated(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type, VkMemoryAllocateFlags flags,
+                           VkDeviceSize alignment, uint8_t kind);  // kind: AllocKind, for the free path
+    void drain_dedicated_cache();
+    struct DedicatedCacheStats {
+        uint64_t reused = 0, reused_bytes = 0, recycled = 0, dropped = 0, held_bytes = 0, entries = 0;
+    };
+    DedicatedCacheStats dedicated_cache_stats() const;
     // The calling thread allocates in the background: its vkAllocateMemory / vkFreeMemory time is not game-thread time
     // (AllocWindow::bg_*, alloc_busy_ns()).
     static void mark_background_alloc_thread();
@@ -298,6 +379,8 @@ public:
 
     bool supports_dynamic_rendering() const { return has_dynamic_rendering_; }
     bool supports_bda() const { return has_bda_; }
+    // Lossy BC -> ASTC transcode (0.1.308): the driver offers textureCompressionASTC_LDR.
+    bool supports_astc() const { return has_astc_; }
     bool supports_depth_clip_control() const { return has_depth_clip_control_; }
     bool depth_bias_clamp_enabled() const { return has_depth_bias_clamp_; }
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
@@ -314,6 +397,37 @@ public:
     // virtual addresses with their access type, vendor fault codes) and returns the non-zero reported
     // addresses. No-op (empty result) without the extension.
     std::vector<uint64_t> log_device_fault();
+    // Same query as log_device_fault(), but silent: the 1 Hz poll (poll_device_fault_once, metal_runtime_diag_gpu.inl)
+    // asks whether a new fault address appeared since the last poll, without logging. Returns the non-zero reported
+    // addresses. Serialized against log_device_fault() by device_fault_mtx_.
+    std::vector<uint64_t> query_device_fault_quiet();
+
+    // VK_EXT_device_address_binding_report (0.1.306): when requested before init() and the driver offers it, the
+    // device reports the GPU virtual address of every image / device-memory binding (BIND) and unbinding (UNBIND)
+    // through a debug-utils messenger, so a fault address can be traced to the image it hit. Set before init(),
+    // from the forensic-breadcrumbs condition (launcher Debug switch or breadcrumbs_next_run) and the
+    // cyport_no_mali_image_ranges marker. No-op without the extension: describe_image_address then reports no ranges.
+    void set_address_binding_report_requested(bool on) { address_binding_report_requested_ = on; }
+    bool has_address_binding_report() const { return has_address_binding_report_; }
+    // One driver-reported binding: baseAddress + size of an image (object_type VK_OBJECT_TYPE_IMAGE, object the
+    // VkImage handle) or a device-memory allocation (VK_OBJECT_TYPE_DEVICE_MEMORY, object the VkDeviceMemory
+    // handle); internal = the driver's own internal object, not a game resource.
+    struct ImageRangeHit {
+        bool hit = false;
+        uint64_t base = 0, size = 0, off = 0;
+        uint64_t object = 0;
+        uint32_t object_type = 0;
+        bool internal = false;
+    };
+    // The live BIND range holding `addr` (false when none does). Lock-only; callable from any thread.
+    ImageRangeHit describe_image_address(uint64_t addr);
+    // Live BIND ranges by kind (images / device memory) and total BIND - UNBIND events seen: the "below every
+    // known image" line says whether the driver reports anything at all.
+    void image_range_counts(uint64_t& ranges, uint64_t& images, uint64_t& memory);
+    // One BIND/UNBIND event from the debug-utils messenger (driver thread): lock-only, never logs, never
+    // allocates in a way that can re-enter the driver.
+    void note_address_binding(uint64_t base, uint64_t size, uint64_t object, uint32_t object_type, bool internal,
+                              bool bind);
 
     // VK_KHR_pipeline_executable_properties enabled: pipelines created with
     // VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR report the driver's compile statistics.
@@ -325,6 +439,17 @@ public:
     // pipelineCreationCacheControl (Vulkan 1.3): VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT asks the
     // pipeline cache only and returns VK_PIPELINE_COMPILE_REQUIRED instead of compiling.
     bool supports_cache_control() const { return has_cache_control_; }
+    // Timeline semaphores (Vulkan 1.2 core, VK_KHR_timeline_semaphore): enabled whenever the driver offers the
+    // feature (en12.timelineSemaphore). MTLSharedEvent is backed by one (0.1.303): GPU signals / waits ride on
+    // vkQueueSubmit2, CPU signals via vkSignalSemaphore. False = the old CPU-only event machinery.
+    bool supports_timeline_semaphore() const { return has_timeline_semaphore_; }
+    // The Metal runtime's GPU timestamp query pool (metal_runtime_diag_gpu.inl, init_gpu_timestamps): registered
+    // so recreate_swapchain() can reset it after draining the queue (a pool whose queries are in flight must not
+    // be read or reset). No-op while unregistered (timestamps off).
+    void set_timestamp_query_pool(VkQueryPool pool, uint32_t query_count) {
+        timestamp_pool_ = pool;
+        timestamp_pool_count_ = query_count;
+    }
     // VK_EXT_shader_module_identifier enabled (with cache control): a pipeline stage can name its module by the
     // identifier the driver gave it, so a pipeline-cache hit needs no SPIR-V (metal_runtime_pso_library.inl).
     bool supports_module_identifiers() const { return has_module_ids_; }
@@ -380,10 +505,15 @@ private:
     bool create_instance(const std::vector<const char*>& inst_exts);
     // Validation layer (CYPORT_VK_VALIDATION, diagnostic): its messages go to the log as CYP_VKVAL.
     void install_validation_messenger();
+    // Address-binding report (0.1.306, VK_EXT_device_address_binding_report): BIND/UNBIND events go to the
+    // image registry (note_address_binding); the messenger itself never logs.
+    void install_address_binding_messenger();
     bool validation_ = false;
     VkDebugUtilsMessengerEXT val_messenger_ = VK_NULL_HANDLE;
 
     std::string driver_label_;
+
+    VkDriverConfig driver_cfg_;  // set_driver_config, read in create_instance()
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
@@ -416,6 +546,7 @@ private:
     VkPhysicalDeviceMemoryProperties mem_props_{};
     bool has_dynamic_rendering_ = false;
     bool has_bda_ = false;
+    bool has_astc_ = false;  // 0.1.308: textureCompressionASTC_LDR (lossy BC -> ASTC transcode)
     bool has_depth_clip_control_ = false;
     bool has_depth_bias_clamp_ = false;
     bool has_depth_clamp_ = false;
@@ -426,11 +557,29 @@ private:
     bool has_mirror_clamp_ = false;
     bool has_headless_ = false;
     bool has_device_fault_ = false;
+    std::mutex device_fault_mtx_;  // serializes log_device_fault() against query_device_fault_quiet()
+    // VK_EXT_device_address_binding_report (0.1.306): driver-reported image / device-memory GPU addresses.
+    bool address_binding_report_requested_ = false;  // set before init(); the extension is only enabled then
+    bool has_address_binding_report_ = false;        // the device got the extension + reportAddressBinding
+    VkDebugUtilsMessengerEXT abr_messenger_ = VK_NULL_HANDLE;  // DEVICE_ADDRESS_BINDING_BIT_EXT only
+    struct ImageRange {
+        uint64_t size = 0;
+        uint64_t object = 0;       // VkImage / VkDeviceMemory handle the range belongs to
+        uint32_t object_type = 0;  // VkObjectType
+        bool internal = false;     // the driver's own internal object
+    };
+    std::mutex image_range_mtx_;  // guards image_ranges_ (taken by the messenger callback and by describe)
+    std::map<uint64_t, ImageRange> image_ranges_ CYP_GUARDED_BY(image_range_mtx_);  // base -> range
+    std::atomic<uint64_t> image_bind_events_{0}, image_unbind_events_{0};
     bool has_exec_props_ = false;
     bool has_gpl_ = false;
     bool gpl_fast_linking_ = false;
     bool has_cache_control_ = false;
+    bool has_timeline_semaphore_ = false;
+    VkQueryPool timestamp_pool_ = VK_NULL_HANDLE;  // registered by the Metal runtime (see set_timestamp_query_pool)
+    uint32_t timestamp_pool_count_ = 0;
     bool has_load_store_op_none_ = false;
+    bool has_synchronization2_ = false;  // 0.1.303 TBDR: VkPhysicalDeviceVulkan13Features::synchronization2
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
@@ -444,12 +593,43 @@ private:
     bool has_buffer_marker_ = false;
     PFN_vkCmdWriteBufferMarkerAMD write_buffer_marker_ = nullptr;
     bool ray_query_requested_ = false;
+    bool mali_ray_query_ = false;  // cyport_mali_rt marker: opt-in to ray queries on Mali (upstream 0.1.298)
     bool has_ray_query_ = false;
     uint32_t accel_scratch_align_ = 1;
     uint32_t translated_subgroup_size_ = 16;
     std::atomic<bool> exec_legend_logged_{false};
     std::atomic<uint64_t> mem_buffers_{0}, mem_buffers_mapped_{0}, mem_images_{0}, mem_heaps_{0}, mem_heaps_mapped_{0};
     std::atomic<uint64_t> mem_pool_blocks_{0}, mem_pool_used_{0}, img_dedicated_pref_{0};
+    // Dedicated recycling cache (reuse_dedicated / recycle_dedicated): exact-size matches only.
+    struct DedicatedCached {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkDeviceSize size = 0;
+        uint32_t mem_type = UINT32_MAX;
+        VkMemoryAllocateFlags flags = 0;
+        VkDeviceSize alignment = 0;
+        uint8_t kind = 0;  // AllocKind, for the free path of a dropped / drained entry
+    };
+    mutable std::mutex dedicated_mtx_;
+    std::vector<DedicatedCached> dedicated_cache_ CYP_GUARDED_BY(dedicated_mtx_);
+    VkDeviceSize dedicated_cached_bytes_ CYP_GUARDED_BY(dedicated_mtx_) = 0;
+    std::atomic<uint64_t> dedicated_reused_{0}, dedicated_reused_bytes_{0}, dedicated_recycled_{0},
+        dedicated_dropped_{0};
+    // Heap slab reserve (allocate_block / free_block / map_block): pre-allocated 64 MiB device memory per memory
+    // type, carved into blocks. A slab's memory is held for heap blocks (mem_heaps_ counts the slab, not the
+    // slices carved from it); slices come back to the slab's free list instead of vkFreeMemory.
+    struct HeapSlab {
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        uint32_t type = 0;
+        void* mapped = nullptr;      // vkMapMemory of the whole slab, once (shared by its blocks)
+        uint32_t mapped_refs = 0;    // blocks in it currently mapped
+        int64_t empty_since_ns = 0;  // steady_ns() when its last slice came back (0: not fully empty)
+        std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> length, coalesced, all multiples of kHeapSlabAlign
+    };
+    mutable std::mutex heap_slab_mtx_;
+    std::vector<std::unique_ptr<HeapSlab>> heap_slabs_ CYP_GUARDED_BY(heap_slab_mtx_);
+    std::atomic<uint64_t> heap_slab_carved_{0}, heap_slab_carved_bytes_{0}, heap_slab_direct_{0},
+        heap_slab_direct_bytes_{0}, heap_slab_grown_{0}, heap_slab_drained_{0};
+    bool grow_heap_slab(uint32_t mem_type);  // one more slab for a type (outside the lock), if under the cap
     std::unique_ptr<GpuAllocator> allocator_;
     bool suballoc_requested_ = false;
     std::mutex lazy_map_mtx_;  // map_lazily

@@ -259,16 +259,43 @@ bool ensure_pipeline() {
         return false;
     }
 
+    // The checked-in .spv.inc blobs are used as-is (no glslc step on the build host), so FP16 conversion
+    // of the MetalFX colour/YCoCg/clamp math happens here, at load: the same RelaxedPrecision pass the
+    // game shaders go through runs over a mutable copy of each blob. History images are R16G16B16A16_SFLOAT,
+    // so fp16 math loses almost nothing (values are stored fp16 anyway); coordinates, depth and motion stay
+    // fp32 by the pass's sink rules. Measured on the 0.1.302 blobs this relaxes 4 of 265 (upscale) and 8 of
+    // 87 (RCAS) float ops — negligible, because the weights derive from gl_GlobalInvocationID and the
+    // variance-clip comparison chain sink-taints the colour statistics; the real FP16 win is in game shaders.
+    std::vector<uint32_t> upscale_spv(std::begin(kUpscaleSpv), std::end(kUpscaleSpv));
+    std::vector<uint32_t> rcas_spv(std::begin(kRcasSpv), std::end(kRcasSpv));
+    if (relaxed_precision_enabled()) {
+        RelaxStats st_up{}, st_rcas{};
+        if (relax_precision_spirv(upscale_spv, &st_up)) {
+            CYP_LOGI(kTag, "MTLFX: RelaxedPrecision upscale %u of %u float operations fp16 (%u kept 32-bit by value range, %u by sink use)",
+                     st_up.relaxed, st_up.candidates, st_up.kept_range, st_up.kept_sink);
+        } else {
+            CYP_LOGW(kTag, "MTLFX: RelaxedPrecision upscale did not parse, left as it is");
+        }
+        if (relax_precision_spirv(rcas_spv, &st_rcas)) {
+            CYP_LOGI(kTag, "MTLFX: RelaxedPrecision RCAS %u of %u float operations fp16 (%u kept 32-bit by value range, %u by sink use)",
+                     st_rcas.relaxed, st_rcas.candidates, st_rcas.kept_range, st_rcas.kept_sink);
+        } else {
+            CYP_LOGW(kTag, "MTLFX: RelaxedPrecision RCAS did not parse, left as it is");
+        }
+    } else {
+        CYP_LOGI(kTag, "MTLFX: RelaxedPrecision off, upscale/RCAS shaders left fp32");
+    }
+
     VkShaderModule sm_up = VK_NULL_HANDLE, sm_rcas = VK_NULL_HANDLE;
     VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    smci.codeSize = sizeof(kUpscaleSpv);
-    smci.pCode = kUpscaleSpv;
+    smci.codeSize = upscale_spv.size() * sizeof(uint32_t);
+    smci.pCode = upscale_spv.data();
     if (vkCreateShaderModule(dev, &smci, nullptr, &sm_up) != VK_SUCCESS) {
         CYP_LOGE(kTag, "MTLFX: upscale shader module creation failed");
         return false;
     }
-    smci.codeSize = sizeof(kRcasSpv);
-    smci.pCode = kRcasSpv;
+    smci.codeSize = rcas_spv.size() * sizeof(uint32_t);
+    smci.pCode = rcas_spv.data();
     if (vkCreateShaderModule(dev, &smci, nullptr, &sm_rcas) != VK_SUCCESS) {
         vkDestroyShaderModule(dev, sm_up, nullptr);
         CYP_LOGE(kTag, "MTLFX: RCAS shader module creation failed");
@@ -632,6 +659,19 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, &set1, 0, nullptr);
     vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, gx, gy, 1);
+    if (g_dispatch_bc_record_only) {
+        DispatchBcInfo in;
+        char d[128];
+        std::snprintf(d, sizeof(d), "mtlfx taau %ux%u->%ux%u", cw, chh, out_w, out_h);
+        in.desc = d;
+        in.kind = 4;
+        add_dispatch_tex(in, s->color);
+        if (use_motion) add_dispatch_tex(in, motion);
+        if (use_depth) add_dispatch_tex(in, depth);
+        if (use_reactive) add_dispatch_tex(in, reactive);
+        // The write target hist[wr] is a MetalFX-internal image (no bindless slot); Layer A covers it.
+        record_dispatch_locked(std::move(in));
+    }
 
     // Barrier between Pass 1 (writes hist[wr]) and Pass 2 (samples hist[wr]).
     VkMemoryBarrier mb_rcas{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -645,6 +685,15 @@ void encode(CypMTLFXScaler* s, CypMTLCommandBuffer* cb) {
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_rcas_layout, 0, 1, &set2, 0, nullptr);
     vkCmdPushConstants(cmd, g_rcas_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rpc), &rpc);
     vkCmdDispatch(cmd, gx, gy, 1);
+    if (g_dispatch_bc_record_only) {
+        DispatchBcInfo in;
+        char d[128];
+        std::snprintf(d, sizeof(d), "mtlfx rcas %ux%u", out_w, out_h);
+        in.desc = d;
+        in.kind = 5;
+        if (direct_out) add_dispatch_tex(in, s->output);  // else the RCAS writes hist[rd], an internal image
+        record_dispatch_locked(std::move(in));
+    }
 
     cb->compute_desc_bound = false;
     if (!direct_out) copy_to_output(cmd, s->hist[rd].image, s->output, out_w, out_h);
@@ -1213,6 +1262,15 @@ void dispatch(VkCommandBuffer cmd, Pipe p, VkDescriptorSet set, const Push& pc, 
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, g_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+    if (g_dispatch_bc_record_only) {
+        DispatchBcInfo in;
+        char d[128];
+        std::snprintf(d, sizeof(d), "mtlfx fg %s %ux%u", p == kSnap ? "snapshot" : p == kScatter ? "scatter" : "gather",
+                      w, h);
+        in.desc = d;
+        in.kind = 6;
+        record_dispatch_locked(std::move(in));
+    }
 }
 
 // An image of ours goes once the command buffers submitted so far are done (the runtime's deferred release).
@@ -1989,6 +2047,18 @@ const char* interpolate_reproject(CypMTLFXFrameInterpolator* f, CypMTLCommandBuf
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_fi_layout, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd, g_fi_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd, (ow + 7) / 8, (oh + 7) / 8, 1);
+    if (g_dispatch_bc_record_only) {
+        DispatchBcInfo in;
+        char d[128];
+        std::snprintf(d, sizeof(d), "mtlfx frame-interp %ux%u", ow, oh);
+        in.desc = d;
+        in.kind = 6;
+        add_dispatch_tex(in, cur);
+        if (pv.tex) add_dispatch_tex(in, pv.tex);
+        if (ds.live) add_dispatch_tex(in, ds.live);
+        add_dispatch_tex(in, out);
+        record_dispatch_locked(std::move(in));
+    }
     cb->compute_desc_bound = false;
     cenc_finish_dispatch(cmd);
     if (bc_wanted(cb)) {

@@ -7,13 +7,14 @@
 // Per-draw breadcrumb (g_draw_bc_on, see metal_runtime_diag_gpu.inl): right after the draw command, under the
 // recording lock of enc->rec. Records what the dump needs to name the draw (pipeline, counts, the vertex / fragment
 // buffer arguments and the index range) and has the GPU write the draw's number once everything before it finished.
+// On Mali (g_draw_bc_record_only) there is no GPU marker: the CPU record is written and the marker write is skipped.
 // `ib` null for non-indexed draws.
 void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, uint64_t count, uint64_t inst,
                             int64_t base_vertex, uint64_t first, const CypMTLBuffer* ib, uint64_t ib_off,
                             uint32_t ib_type_bytes) {
     if (!g_draw_bc_on || !enc->cmd_buf || !bc_wanted(enc->cmd_buf)) return;
     const PFN_vkCmdWriteBufferMarkerAMD mark = g_vk->write_buffer_marker();
-    if (!mark) return;
+    if (!mark && !g_draw_bc_record_only) return;  // Mali: records without the GPU marker (g_draw_bc_record_only)
     uint32_t seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     if (seq == 0) seq = g_draw_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
     DrawBcInfo info;
@@ -46,10 +47,36 @@ void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, u
         std::lock_guard lock(g_draw_bc_mtx);
         (*g_draw_bc_info)[seq % kDrawBcSlots] = std::move(info);
     }
-    mark(enc->rec->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_draw_bc_buf.buffer,
-         static_cast<VkDeviceSize>(seq % kDrawBcSlots) * 4, seq);
+    if (mark) {
+        mark(enc->rec->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_draw_bc_buf.buffer,
+             static_cast<VkDeviceSize>(seq % kDrawBcSlots) * 4, seq);
+    }
     if (!enc->bc_draws) enc->bc_draws = new std::vector<uint32_t>();
     enc->bc_draws->push_back(seq);
+}
+
+// Fills a DispatchBcInfo from a compute encoder's bound arguments (0.1.306): StageArgs buffers[] are the device
+// addresses the shader reads, textures[] are bindless slot indices. No resolution here: labels are resolved at
+// dump time (describe_draw_buffer / describe_slot_diag). Caps at 8 each and counts the overflow.
+void fill_dispatch_enc(DispatchBcInfo& in, const CypMTLComputeCommandEncoder* enc) {
+    for (uint8_t i = 0; i < 32; ++i) {
+        if (enc->cs_args.buffers[i]) {
+            if (in.n_bufs < 8) {
+                in.bufs[in.n_bufs++] = {i, enc->cs_buf_base[i], enc->cs_args.buffers[i]};
+            } else {
+                ++in.bufs_overflow;
+            }
+        }
+    }
+    for (uint8_t i = 0; i < 64; ++i) {
+        if (enc->cs_args.textures[i]) {
+            if (in.n_texs < 8) {
+                in.texs[in.n_texs++] = {i, enc->cs_args.textures[i]};
+            } else {
+                ++in.texs_overflow;
+            }
+        }
+    }
 }
 
 // Vertex source statistics (g_stat_draws_vin / g_stat_draws_pulled).
@@ -394,6 +421,10 @@ bool cenc_dispatch_prologue_locked(CypMTLComputeCommandEncoder* enc, VkPipeline 
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         enc->bound_pipeline = pipe;
     }
+    // A compute pipeline bound here (or already bound by an earlier dispatch of this encoder) replaces any BC
+    // decode pipeline bound on this command buffer: the decode bind cache must not claim the decode pipeline is
+    // still bound (metal_runtime_bcn.inl). Runs on every dispatch; the check inside is a lock and two compares.
+    bcn::note_external_bind(cmd, pipe);
     vkCmdPushConstants(cmd, g_shared_pipeline_layout, VK_SHADER_STAGE_ALL, 0, sizeof(pc), &pc);
     // EXP kExpQcomUboCbuffers: the constant buffers this kernel reads as UBOs (ray tracing kernels never do).
     if (ubo_cbuffers() && !enc->active_pso->rt_linked && enc->active_pso->fn) {
@@ -414,14 +445,24 @@ bool cenc_dispatch_prologue_locked(CypMTLComputeCommandEncoder* enc, VkPipeline 
     // a UCHE clean to memory, which compute -> compute reads (both through UCHE) do not need.
     //
     // On Turnip the compute -> compute barrier is a wait for idle whatever its access masks say (tu_flush_for_stage:
-    // source and destination are the same stage), about 150 a frame in the open world. It is required whenever this
-    // dispatch reads or overwrites what the previous one wrote, and which dispatches do is not known here. Measured
-    // in 0.1.128 with an experiment that dropped 94 of 148 of them per frame: GPU time moved by at most 0.5 ms of
-    // 78 (docs/optimization-audit-3.md), so there is nothing to gain from tracking dispatch dependencies.
+    // source and destination are the same stage), about 150 a frame in the open world (111.7 in the 0.1.302 log).
+    // It is required whenever this dispatch reads or overwrites what the previous one wrote. Measured in 0.1.128
+    // with an experiment that dropped 94 of 148 of them per frame: GPU time moved by at most 0.5 ms of 78
+    // (docs/optimization-audit-3.md) — but that was Turnip, and the barrier count still costs CPU recording time
+    // (the 0.1.302 log shows ~112 c->c barriers per frame at ~2,700 draws), so 0.1.303 tracks dispatch
+    // dependencies after all, conservatively (compute_dirty_can_skip_locked): the barrier is skipped only when
+    // the new dispatch provably touches none of the resources pending dispatches wrote. Indirect dispatches
+    // (their args buffer may be written at an offset the exact-address set cannot match), ray-tracing-linked
+    // pipelines (acceleration structures are not in the set), unknown shaders, pending blit copies and an
+    // empty or overflowed dirty set all keep the barrier.
+    const bool cc = enc->cmd_buf->compute_finish_pending;
+    const bool can_skip = cc && !indirect && !enc->cmd_buf->xfer_pending && enc->active_pso && enc->active_pso->fn &&
+                          !enc->active_pso->rt_linked &&
+                          compute_dirty_can_skip_locked(enc->cmd_buf, enc->cs_args);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    if (!enc->cmd_buf->compute_finish_pending) {
+    if (!cc) {
         // Vertex-shader storage writes of an earlier render pass as well (R7, docs/runtime-audit.md).
         src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
@@ -440,13 +481,24 @@ bool cenc_dispatch_prologue_locked(CypMTLComputeCommandEncoder* enc, VkPipeline 
         dst_stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
         mb.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
     }
+    // The sync-test barrier stays unconditional: it is a diagnostic that inserts a full barrier when a
+    // sync-test site is enabled (off by default), and skipping it together with the real barrier would
+    // weaken the test.
     sync_test::full_barrier(cmd, sync_test::kDispatch);
-    vkCmdPipelineBarrier(cmd, src_stages, dst_stages, 0, 1, &mb, 0, nullptr, 0, nullptr);
-    count_barrier(enc->cmd_buf->compute_finish_pending ? kBarDispatchCc : kBarDispatchFull);
+    if (!can_skip) {
+        // 0.1.303 TBDR: narrow masks already, so the barrier goes through cmd_memory_barrier
+        // (vkCmdPipelineBarrier2 when synchronization2 is enabled, else the legacy call).
+        cmd_memory_barrier(cmd, src_stages, dst_stages, mb.srcAccessMask, mb.dstAccessMask);
+        count_barrier(cc ? kBarDispatchCc : kBarDispatchFull);
+    }
     return true;
 }
 
 // Makes compute writes visible to everything that may follow (draws, copies, indirect args).
+// 0.1.303 TBDR: deliberately NOT converted to vkCmdPipelineBarrier2 — its destination is genuinely
+// "everything that follows" (ALL_COMMANDS | HOST), so the sync2 form with identical masks would gain
+// nothing and narrowing the destination would need an audit of every consumer (including the
+// acceleration-structure builds that flush_compute_writes_locked orders). The legacy call stays.
 void cenc_finish_dispatch(VkCommandBuffer cmd) {
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -492,6 +544,7 @@ void flush_compute_writes_locked(CypMTLCommandBuffer* cb) CYP_REQUIRES_SHARED(g_
     cb->compute_finish_pending = false;
     cb->xfer_pending = false;
     cb->xfer_n = 0;
+    compute_dirty_clear_locked(cb);  // 0.1.303 TBDR: the barrier below makes the pending writes visible
     if (cb->cmd == VK_NULL_HANDLE) return;
     if (!xfer) {
         cenc_finish_dispatch(cb->cmd);
@@ -635,10 +688,13 @@ void split_cmd_buf_after_heavy_compute_locked(CypMTLCommandBuffer* cb) CYP_REQUI
     cb->compute_finish_pending = false;  // the full barrier below orders the ended chunk before everything
     cb->xfer_pending = false;
     cb->xfer_n = 0;
+    compute_dirty_clear_locked(cb);  // 0.1.303 TBDR: the chunk-start barrier below orders the ended chunk
+    cb_invalidate_vp_sc_locked(cb);  // 0.1.303 TBDR: a fresh VkCommandBuffer has no dynamic state yet
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb->cmd, &bi);
+    bcn::invalidate_cmd(cb->cmd);  // a recycled handle must not inherit a stale BC decode bind (bcn.inl)
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
     mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -803,11 +859,26 @@ void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
     cs_tg_stats::count_direct(gx, gy, gz, tg);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     enc->cmd_buf->compute_finish_pending = true;
+    // 0.1.303 TBDR: this dispatch's bound resources join the dirty set (the next dispatch's prologue
+    // skips its barrier only when it touches none of them).
+    compute_dirty_note_dispatch_locked(enc->cmd_buf, enc->cs_args);
     if (g_bc_forensic) flush_compute_writes_locked(enc->cmd_buf);  // forensic breadcrumbs read results right away
     if (bc_wanted(enc->cmd_buf)) {
         breadcrumb(enc->cmd_buf, enc->cmd_buf->cmd, "dispatch " + trace_fn_tag(enc->active_pso->fn) + " groups=" + std::to_string(gx) + "x" +
                                           std::to_string(gy) + "x" + std::to_string(gz) + " tg=" + std::to_string(tg.width) + "x" +
                                           std::to_string(tg.height) + "x" + std::to_string(tg.depth));
+    }
+    if (g_dispatch_bc_record_only) {
+        DispatchBcInfo in;
+        char d[224];
+        std::snprintf(d, sizeof(d), "dispatch %s groups=%ux%ux%u tg=%llux%llux%llu",
+                      trace_fn_tag(enc->active_pso->fn).c_str(), gx, gy, gz,
+                      static_cast<unsigned long long>(tg.width), static_cast<unsigned long long>(tg.height),
+                      static_cast<unsigned long long>(tg.depth));
+        in.desc = d;
+        in.kind = 0;
+        fill_dispatch_enc(in, enc);
+        record_dispatch_locked(std::move(in));
     }
     if (static_cast<uint64_t>(gx) * gy * gz >= kHeavyDispatchGroups) {
         ++enc->cmd_buf->heavy_dispatches;  // read by split_heavy_compute_update when the command buffer completes
@@ -858,6 +929,8 @@ void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
     cs_tg_stats::count_direct(gx, gy, gz, tg);
     vkCmdDispatch(enc->cmd_buf->cmd, gx, gy, gz);
     enc->cmd_buf->compute_finish_pending = true;
+    // 0.1.303 TBDR: this dispatch's bound resources join the dirty set (see cenc_dispatch).
+    compute_dirty_note_dispatch_locked(enc->cmd_buf, enc->cs_args);
     if (g_bc_forensic) flush_compute_writes_locked(enc->cmd_buf);
     if (bc_wanted(enc->cmd_buf)) {
         breadcrumb(enc->cmd_buf, enc->cmd_buf->cmd, "dispatchThreads " + trace_fn_tag(enc->active_pso->fn) + " grid=" + std::to_string(grid[0]) +
@@ -865,6 +938,18 @@ void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize 
                                           std::to_string(gx) + "x" + std::to_string(gy) + "x" + std::to_string(gz) +
                                           " tg=" + std::to_string(tg.width) + "x" + std::to_string(tg.height) + "x" +
                                           std::to_string(tg.depth));
+    }
+    if (g_dispatch_bc_record_only) {
+        DispatchBcInfo in;
+        char d[224];
+        std::snprintf(d, sizeof(d), "dispatchThreads %s grid=%ux%ux%u groups=%ux%ux%u tg=%llux%llux%llu",
+                      trace_fn_tag(enc->active_pso->fn).c_str(), grid[0], grid[1], grid[2], gx, gy, gz,
+                      static_cast<unsigned long long>(tg.width), static_cast<unsigned long long>(tg.height),
+                      static_cast<unsigned long long>(tg.depth));
+        in.desc = d;
+        in.kind = 1;
+        fill_dispatch_enc(in, enc);
+        record_dispatch_locked(std::move(in));
     }
     if (static_cast<uint64_t>(gx) * gy * gz >= kHeavyDispatchGroups) {
         ++enc->cmd_buf->heavy_dispatches;  // read by split_heavy_compute_update when the command buffer completes

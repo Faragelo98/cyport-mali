@@ -31,6 +31,13 @@ struct MetalPerfStats {
 
 void get_perf_stats(MetalPerfStats& out);
 
+// Fault attribution (Mali per-draw / per-dispatch records, metal_runtime_diag_gpu.inl): dump the newest recorded
+// draws and dispatches after a frame stall or a new VK_EXT_device_fault address, and poll the driver for new fault
+// addresses. Both are no-ops unless the records are on (forensic breadcrumbs + mali_draw_records /
+// mali_dispatch_records). Called from the runner's stall sampler.
+void dump_fault_draw_records(const char* reason);
+void poll_device_fault_records();
+
 // Android surface lifecycle (JNI). surface_lost(): the SurfaceView went away (app in the background); called from
 // surfaceDestroyed, it releases the swapchain before it returns (GPU idle first). Until surface_available() hands over
 // the new window (acquired by the caller, ownership passes to the Metal layer; it is swapped in on the render thread),
@@ -64,13 +71,35 @@ struct MetalDebugOptions {
     // execution barrier), so a DEVICE_LOST report names the faulting unit; per-unit timestamps in every frame.
     // Costs GPU time (serializes the GPU at every unit). Off: timestamps only, sampled every 8th frame.
     bool gpu_breadcrumbs = false;
+    // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
+    // VK_AMD_buffer_marker), so a fault address from VK_EXT_device_fault (or a frame stall) can be traced to the
+    // draws that were given it. false = marker file cyport_no_mali_draw_records. The records only exist when
+    // forensic breadcrumbs are on, which is off by default.
+    bool mali_draw_records = true;
+    // ARM Mali only (0.1.306): forensic runs also record each compute dispatch's shader, group counts and bound
+    // buffers / bindless texture slots, so a fault address the draws do not cover can be traced to the dispatch
+    // that bound it. false = marker file cyport_no_mali_dispatch_records. Same gate as mali_draw_records.
+    bool mali_dispatch_records = true;
+    // ARM Mali only (0.1.306): the Vulkan device reports image / device-memory GPU addresses
+    // (VK_EXT_device_address_binding_report, set on VkContext before init), so a fault address can be traced to
+    // the image it hit. false = marker file cyport_no_mali_image_ranges; the dispatch records still name the
+    // bound texture slots (bindless slot metadata). The records only exist when forensic breadcrumbs are on.
+    bool mali_image_ranges = true;
     // BC textures decoded on the GPU even though the driver samples BC: the path a driver without
     // textureCompressionBC (Mali) always takes. No launcher switch since 0.1.282 (developer use only); read when the
     // first texture is created.
     bool bc_decode_force = false;
+    // Lossy BC -> ASTC 4x4 transcode (0.1.308): BC1/2/3/7 textures are re-encoded as ASTC at upload, so they
+    // stay compressed on the GPU (8 bpp instead of 32 bpp RGBA). astc_transcode is the kill switch (marker
+    // cyport_no_astc_transcode); astc_bc1/bc2/bc3/bc7 are the per-format switches (markers cyport_no_astc_bc1
+    // etc.). astc_cache_dir is the disk-cache directory (<data_dir>/astc_cache, empty = no cache).
+    bool astc_transcode = true;
+    bool astc_bc1 = true, astc_bc2 = true, astc_bc3 = true, astc_bc7 = true;
+    std::string astc_cache_dir;
     // Performance diagnostics (launcher switch): sampled GPU timestamps ("GPU profile" / "GPU top" log lines),
-    // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost.
-    bool perf_diagnostics = true;
+    // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost. Default off
+    // since 0.1.303 (was true): normal play must not pay for the Flash probe or per-frame timestamp queries.
+    bool perf_diagnostics = false;
 
     // PSO library (empty = off): every pipeline state the game creates is recorded here, version independent,
     // so warm_up_pipelines() can rebuild them into the VkPipelineCache before the game starts.
@@ -93,11 +122,14 @@ struct MetalDebugOptions {
     // measured GPU load so it stays below ~75%, and moved down / up as the phone heats up and cools down. Less GPU work
     // for about the picture rate the game had without frame generation.
     bool mtlfx_fg_eco = false;
-    // Experimental (marker file cyport_heap_placement, docs/optimization-audit-4.md P6): resources the game makes
-    // from an automatic MTLHeap are placed in memory blocks the heap owns; with the word "alias" in the file,
-    // makeAliasable also lets later resources of the heap reuse their memory (as on a Mac). 0.1.177 / 0.1.178 had both
-    // on by default and showed garbage on world textures in a run (log 212245). Off: every heap resource gets its own
-    // allocation and makeAliasable does nothing, as up to 0.1.176.
+    // MTLHeap placement (docs/optimization-audit-4.md P6): resources the game makes from an automatic MTLHeap are
+    // placed in memory blocks the heap owns; with the word "alias" in the marker file cyport_heap_placement,
+    // makeAliasable also lets later resources of the heap reuse their memory (as on a Mac). Placement is on by
+    // default below 10 GiB of game memory (configure_metal's low-memory default; the marker turns it on above that,
+    // the word "off" turns even the default off). 0.1.177 / 0.1.178 had both on by default and showed garbage on
+    // world textures in a run (log 212245): reused memory that was not zeroed, now closed by zeroing a freed range
+    // in the init batch before reuse, and aliasing stays off unless the marker opts in. Off: every heap resource
+    // gets its own allocation and makeAliasable does nothing, as up to 0.1.176.
     bool heap_placement = false;
     bool heap_aliasing = false;
     bool heap_small_blocks = false;  // 16 MiB heap blocks instead of 32 (the low-memory default, docs/memory-8gb.md)

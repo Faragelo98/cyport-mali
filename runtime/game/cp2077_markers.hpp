@@ -26,7 +26,7 @@ struct MarkerSettings {
     bool gbuffer_null_fs = false;  // cyport_gbuffer_null_fs: G-buffer fragment shaders replaced (measurement)
     bool gbuffer_null_vs = false;  // cyport_gbuffer_null_vs: G-buffer vertex shaders replaced too (measurement)
     bool heap_placement = false;   // cyport_heap_placement: MTLHeap resources placed in the heap's blocks
-    bool heap_placement_off = false;  // the word "off" in it: not even the low-memory default (0.1.287)
+    bool heap_placement_off = false;  // the word "off" in it: not even the low-memory default (configure_metal)
     bool heap_aliasing = false;    //   ... with the word "alias": makeAliasable gives memory back to the heap
     bool texture_pool = true;      // cyport_no_texture_pool = false: one allocation per texture (P10)
     bool shader_modules_on_disk = true;  // cyport_keep_shader_modules = false: every function keeps its VkShaderModule
@@ -50,6 +50,26 @@ struct MarkerSettings {
     std::string vk_validation;
     // cyport_no_shader_pretranslate: no background translation of the game's whole shader caches (0.1.292).
     bool no_shader_pretranslate = false;
+    // cyport_mali_rt: explicit opt-in to ray queries on Mali (vendorID 0x13B5). Without it ray query stays off on
+    // Mali even when requested (upstream 0.1.298, ported from Machlator: on Mali-G720/G615 ray query enabled
+    // created ~100 RT pipelines with zero function handles and both runs lost the device). Seif's G925 logs never
+    // showed DEVICE_LOST with RT on — this is a safety default, not a fix for a crash he had.
+    bool mali_rt = false;
+    // cyport_no_mali_draw_records: no per-draw CPU records on Mali in forensic runs (MetalDebugOptions::
+    // mali_draw_records). Default true: the records only exist when forensic breadcrumbs are on.
+    bool mali_draw_records = true;
+    // cyport_no_mali_dispatch_records (0.1.306): no per-dispatch CPU records on Mali in forensic runs
+    // (MetalDebugOptions::mali_dispatch_records). Default true: same gate as mali_draw_records.
+    bool mali_dispatch_records = true;
+    // cyport_no_mali_image_ranges (0.1.306): the device does not report image / device-memory GPU addresses
+    // (MetalDebugOptions::mali_image_ranges; VkContext::set_address_binding_report_requested). Default true:
+    // the dispatch records still name the bound texture slots.
+    bool mali_image_ranges = true;
+    // Lossy BC -> ASTC transcode (0.1.308): on by default. cyport_no_astc_transcode turns it off entirely;
+    // cyport_no_astc_bc1/bc2/bc3/bc7 turn off one format. The transcode is lossy (nearest-LUT encoder), so
+    // these are the backstop if a texture looks wrong.
+    bool astc_transcode = true;
+    bool astc_bc1 = true, astc_bc2 = true, astc_bc3 = true, astc_bc7 = true;
 
     // --- Files in the log folder ---
     std::vector<std::string> game_args;  // cyport_game_args.txt: extra command-line arguments, one per line

@@ -177,6 +177,14 @@ VkCommandBuffer init_cmd_locked() CYP_REQUIRES(g_init_mtx);
 void flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx);
 void init_image_create_locked(VkImage img, VkImageAspectFlags aspect, uint32_t mips, uint32_t layers, VkImageLayout home)
     CYP_REQUIRES(g_init_mtx);
+// Deferred zeroing of a new sub-allocated texture (metal_runtime_submit_cmd_pools.inl, issue 3): the creation fill is
+// recorded into the init batch only when the batch's image work is recorded, and dropped when replaceRegion copies
+// covered the whole texture first. add / note_copy callers hold g_init_mtx; cancel locks it itself (the image is gone,
+// so its fill is moot: the range's next owner registers its own).
+void pending_tex_zero_add_locked(VkImage img, VkBuffer whole, VkDeviceSize off, VkDeviceSize size, uint32_t mips,
+                                 uint32_t layers, uint32_t w, uint32_t h, uint32_t d) CYP_REQUIRES(g_init_mtx);
+void pending_tex_zero_note_copy_locked(VkImage img, const VkBufferImageCopy& region) CYP_REQUIRES(g_init_mtx);
+void pending_tex_zero_cancel(VkImage img);
 extern std::vector<vk::VkAllocatedBuffer> g_init_staging CYP_GUARDED_BY(g_init_mtx);
 // GPU completion tracking (defined with the completion thread).
 extern std::atomic<uint64_t> g_completed_seq;
@@ -192,6 +200,8 @@ std::atomic<uint64_t> g_stat_buf_opt_n[4][2]{}, g_stat_buf_opt_bytes[4][2]{};
 std::atomic<uint64_t> g_stat_buf_gpu_zeroed{0};  // Private buffers zeroed by vkCmdFillBuffer instead of memset
 // Textures in a range of the GPU allocator, zeroed in the init batch at creation (phase 3 M1).
 std::atomic<uint64_t> g_stat_tex_gpu_zeroed{0}, g_stat_tex_gpu_zeroed_bytes{0};
+// Creation fills skipped because replaceRegion copies covered every mip/layer before the batch was recorded (issue 3).
+std::atomic<uint64_t> g_stat_tex_zero_skipped{0}, g_stat_tex_zero_skipped_bytes{0};
 // Memory queries of the game, for the "Memory queries" line (docs/runtime-audit.md, M2 / M5 / M8): whether it polls the
 // device budget, reads Private buffers through -contents (Metal returns nil there; the runtime returns its mapping), and
 // which purgeable states it asks for ([buffer / texture / heap][MTLPurgeableState 1 KeepCurrent .. 4 Empty; 0 = other]).
@@ -445,6 +455,7 @@ struct SlotDiag {
     uint8_t depth_view = 0;   // binding 6 holds this texture's own depth view (else the D32 fallback)
     uint32_t generation = 0;  // registrations of this slot so far (> 1: recycled id)
     uint64_t live_frame = 0, released_frame = 0;
+    VkImage image = VK_NULL_HANDLE;  // 0.1.306: the VkImage this slot's texture owns (for fault attribution)
 };
 std::vector<SlotDiag> g_slot_diag;
 struct SamplerDiag {
@@ -482,6 +493,19 @@ void log_53f4_slot_at_fault() {
              static_cast<unsigned long long>(d->released_frame),
              static_cast<unsigned long long>(g_present_count.load(std::memory_order_relaxed)));
 }
+// VkImage handle -> bindless slot, for fault attribution (0.1.306): a driver-reported image address resolves
+// to the texture that owns the image (describe_fault_address_images). Guarded by g_bindless_mtx, filled in
+// note_slot_live; a destroyed image keeps its entry until the slot is re-registered, and then resolves to the
+// slot's state (2 released), which is itself the answer. A stale entry is never consulted for a live range: a
+// destroyed image has no live BIND range, and a reused VkImage handle is overwritten by the new texture's
+// note_slot_live.
+std::map<VkImage, uint32_t> g_image_slot;
+uint32_t slot_of_image(uint64_t image_handle) {
+    if (!image_handle) return UINT32_MAX;
+    std::lock_guard lock(g_bindless_mtx);
+    auto it = g_image_slot.find(reinterpret_cast<VkImage>(image_handle));
+    return it == g_image_slot.end() ? UINT32_MAX : it->second;
+}
 // Call before the texture's slot descriptors are written (register_bindless_depth_texture_id sets depth_view).
 void note_slot_live(const CypMTLTexture* t) {
     if (!t) return;
@@ -500,6 +524,24 @@ void note_slot_live(const CypMTLTexture* t) {
     ++d->generation;
     d->live_frame = g_present_count.load(std::memory_order_relaxed);
     d->released_frame = 0;
+    d->image = t->vk_img.image;
+    if (t->vk_img.image != VK_NULL_HANDLE)
+        g_image_slot[t->vk_img.image] = static_cast<uint32_t>(t->gpu_id - 0x10000001ULL);
+}
+// One bindless texture slot's diagnostics (0.1.306, for the per-dispatch dump): the same fields
+// log_53f4_slot_at_fault prints for one slot, in one line.
+std::string describe_slot_diag(uint32_t slot) {
+    std::lock_guard lock(g_bindless_mtx);
+    const SlotDiag* d = slot_diag_locked(0x10000001ULL + slot);
+    if (!d) return "outside the bindless table";
+    char o[256];
+    std::snprintf(o, sizeof(o),
+                  "tex id=0x%llx fmt=%u %ux%u layers=%u mips=%u state=%u (1 live, 2 released, 3 reset) gen=%u "
+                  "live@%llu released@%llu",
+                  static_cast<unsigned long long>(0x10000001ULL + slot), d->vk_fmt, d->w, d->h, d->layers, d->mips,
+                  d->state, d->generation, static_cast<unsigned long long>(d->live_frame),
+                  static_cast<unsigned long long>(d->released_frame));
+    return o;
 }
 
 struct PushConstantsData {
@@ -716,6 +758,54 @@ bool describe_fault_address(uint64_t addr) {
     }
     return false;
 }
+// Returns true when addr is inside a driver-reported image / device-memory range (0.1.306, Layer A). Mirrors
+// describe_fault_address: on a hit it logs the range and the bindless slot label when the range's VkImage is a
+// game texture; on a miss it logs the live-range counts, which say whether the driver reports anything at all
+// (0 BIND ranges = Layer A is dead on this driver, and the slot metadata in the dispatch dump is the only image
+// attribution). No-op (false) when image reporting is off or the context is gone.
+bool describe_fault_address_images(uint64_t addr) {
+    if (!g_mali_image_ranges || !g_vk) {
+        CYP_LOGE("CYP_MTL", "  addr 0x%llx: image address reporting off (marker cyport_no_mali_image_ranges)",
+                 static_cast<unsigned long long>(addr));
+        return false;
+    }
+    uint64_t ranges = 0, images = 0, memory = 0;
+    g_vk->image_range_counts(ranges, images, memory);
+    const vk::VkContext::ImageRangeHit hit = g_vk->describe_image_address(addr);
+    if (!hit.hit) {
+        CYP_LOGE("CYP_MTL", "  addr 0x%llx: below every known image (%llu BIND ranges live: %llu images, %llu device-memory)",
+                 static_cast<unsigned long long>(addr), static_cast<unsigned long long>(ranges),
+                 static_cast<unsigned long long>(images), static_cast<unsigned long long>(memory));
+        return false;
+    }
+    if (hit.internal) {
+        CYP_LOGE("CYP_MTL", "  addr 0x%llx: INSIDE driver-internal object 0x%llx [0x%llx, +0x%llx) at +0x%llx (not a game resource)",
+                 static_cast<unsigned long long>(addr), static_cast<unsigned long long>(hit.object),
+                 static_cast<unsigned long long>(hit.base), static_cast<unsigned long long>(hit.size),
+                 static_cast<unsigned long long>(hit.off));
+        return true;
+    }
+    if (hit.object_type == VK_OBJECT_TYPE_IMAGE) {
+        const uint32_t slot = slot_of_image(hit.object);
+        if (slot != UINT32_MAX) {
+            CYP_LOGE("CYP_MTL", "  addr 0x%llx: INSIDE image %s [0x%llx, +0x%llx) at +0x%llx",
+                     static_cast<unsigned long long>(addr), describe_slot_diag(slot).c_str(),
+                     static_cast<unsigned long long>(hit.base), static_cast<unsigned long long>(hit.size),
+                     static_cast<unsigned long long>(hit.off));
+        } else {
+            CYP_LOGE("CYP_MTL", "  addr 0x%llx: INSIDE VkImage 0x%llx [0x%llx, +0x%llx) at +0x%llx (not a bindless game texture: swapchain / MetalFX-internal image)",
+                     static_cast<unsigned long long>(addr), static_cast<unsigned long long>(hit.object),
+                     static_cast<unsigned long long>(hit.base), static_cast<unsigned long long>(hit.size),
+                     static_cast<unsigned long long>(hit.off));
+        }
+        return true;
+    }
+    CYP_LOGE("CYP_MTL", "  addr 0x%llx: INSIDE device-memory object 0x%llx [0x%llx, +0x%llx) at +0x%llx (image memory, not a buffer)",
+             static_cast<unsigned long long>(addr), static_cast<unsigned long long>(hit.object),
+             static_cast<unsigned long long>(hit.base), static_cast<unsigned long long>(hit.size),
+             static_cast<unsigned long long>(hit.off));
+    return true;
+}
 // A faulting address outside every buffer is usually `pointer + field offset`, where the pointer was read
 // from game memory (argument buffers / descriptor tables). Scans every host-mapped MTLBuffer for 64-bit values
 // in [addr - 64 KiB, addr] and logs where they live plus the neighbouring qwords, so the bad pointer can be
@@ -727,7 +817,11 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     if (addrs.empty()) return;
     constexpr uint64_t kWindow = 0x10000;
     const uint64_t lo_all = addrs.front() > kWindow ? addrs.front() - kWindow : 0, hi_all = addrs.back();
-    std::lock_guard lock(g_buf_range_mtx);
+    // Lock order (see name_draws_holding, metal_runtime_diag_gpu.inl): the scan holds g_buf_range_mtx, then drops
+    // it before name_draws_holding() takes g_draw_bc_mtx (dump_pass_draws nests g_buf_range_mtx inside
+    // g_draw_bc_mtx, so this order cannot deadlock).
+    std::vector<uint64_t> hit_addrs;  // addresses of the qwords holding a fault pointer (for name_draws_holding)
+    std::unique_lock lock(g_buf_range_mtx);
     uint32_t hits = 0;
     uint64_t scanned = 0;
     for (const auto& [base, r] : g_buf_ranges) {
@@ -751,6 +845,7 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
                              static_cast<unsigned long long>(a - v), r.label.c_str(), static_cast<unsigned long long>(base),
                              static_cast<unsigned long long>(i * 8), qw(-2), qw(-1), qw(0), qw(1), qw(2));
                     ++hits;
+                    if (hit_addrs.size() < 8) hit_addrs.push_back(base + i * 8);
                     break;
                 }
             }
@@ -759,6 +854,16 @@ void scan_buffers_for_fault_pointers(std::vector<uint64_t> addrs) {
     CYP_LOGE("CYP_MTL", "  fault-pointer scan: %u hit(s) in %llu MiB of mapped buffers%s", hits,
              static_cast<unsigned long long>(scanned >> 20),
              hits ? "" : " (the pointer was computed by a shader or lives in GPU-only memory)");
+    // The scan is done: drop g_buf_range_mtx before naming the draws (see the lock-order comment above).
+    lock.unlock();
+    if (!hit_addrs.empty() && g_draw_bc_info && g_draw_bc_record_only) {
+        CYP_LOGE("CYP_MTL", "per-draw records: the newest recorded draws whose bound buffers held a fault pointer:");
+        for (uint64_t addr : hit_addrs) name_draws_holding(addr);
+    }
+    if (!hit_addrs.empty() && g_dispatch_bc_info && g_dispatch_bc_record_only) {
+        CYP_LOGE("CYP_MTL", "per-dispatch records: the newest recorded dispatches whose bound buffers held a fault pointer:");
+        for (uint64_t addr : hit_addrs) name_dispatches_holding(addr);
+    }
 }
 
 VkDescriptorSetLayout g_bindless_set_layout = VK_NULL_HANDLE;

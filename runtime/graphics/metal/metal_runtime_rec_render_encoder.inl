@@ -556,8 +556,11 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         cb->raster_owner = nullptr;
         return enc;
     }
-    vkCmdSetViewport(cb->cmd, 0, 1, &vp);
-    vkCmdSetScissor(cb->cmd, 0, 1, &sc);
+    // 0.1.303 TBDR: the per-command-buffer viewport/scissor cache is invalidated by a new render pass,
+    // so the pass re-sends its own values below and later encoders of this pass skip re-sending them.
+    cb_invalidate_vp_sc_locked(cb);
+    cb_set_viewport_locked(cb, vp);
+    cb_set_scissor_locked(cb, sc);
     cb->raster_owner = enc;
     return enc;
 }
@@ -637,8 +640,9 @@ void enc_set_viewport(CypMTLRenderCommandEncoder* enc, objc::SEL, MTLViewport vp
     }
     RecGuard rg(enc->rec);
     if (enc->rec->raster_owner == enc) {
-        vkCmdSetViewport(enc->rec->cmd, 0, 1, &v);
-        hot_add(kHotDynCalls);
+        // 0.1.303 TBDR: through the per-command-buffer cache (a no-op when another encoder already
+        // sent this viewport into rec->cmd).
+        if (cb_set_viewport_locked(enc->rec, v)) hot_add(kHotDynCalls);
         enc->vp_pending = false;
     }
 }
@@ -654,8 +658,8 @@ void enc_set_scissor(CypMTLRenderCommandEncoder* enc, objc::SEL, MTLScissorRect 
     }
     RecGuard rg(enc->rec);
     if (enc->rec->raster_owner == enc) {
-        vkCmdSetScissor(enc->rec->cmd, 0, 1, &r);
-        hot_add(kHotDynCalls);
+        // 0.1.303 TBDR: through the per-command-buffer cache (see enc_set_viewport).
+        if (cb_set_scissor_locked(enc->rec, r)) hot_add(kHotDynCalls);
         enc->sc_pending = false;
     }
 }
@@ -698,6 +702,10 @@ void enc_set_vertex_stride(CypMTLRenderCommandEncoder* enc, uint64_t stride, uin
 // - legacy_record_paths: all of it on any change, as up to 0.1.224.
 // A sub-encoder's secondary command buffer starts with no state at all (raster_owner == nullptr): its first draw sends
 // everything.
+// 0.1.303 TBDR: the per-command-buffer viewport/scissor cache (cb_set_viewport_locked / cb_set_scissor_locked) is
+// invalidated at the same events (a fresh VkCommandBuffer, a chunk split, vkCmdExecuteCommands, a new render pass,
+// and the internal present copy that sets its own viewport/scissor), so a cached value always matches what is
+// actually in rec->cmd.
 void apply_raster_state_locked(CypMTLRenderCommandEncoder* enc) CYP_REQUIRES_SHARED(g_vk_cmd_mtx) {
     EncoderRasterState& r = enc->raster;
     VkCommandBuffer cmd = enc->rec->cmd;
@@ -713,9 +721,11 @@ void apply_raster_state_locked(CypMTLRenderCommandEncoder* enc) CYP_REQUIRES_SHA
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, enc->bound_pipeline);
             hot_add(kHotPipeBinds);
         }
-        vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
-        vkCmdSetScissor(cmd, 0, 1, &enc->cur_sc);
-        calls += 2;
+        // 0.1.303 TBDR: through the per-command-buffer cache — an owner change no longer re-sends a
+        // viewport/scissor the command buffer already has (the 0.1.302 log's 28-31% redundant calls
+        // are mostly these re-sends within a pass).
+        if (cb_set_viewport_locked(enc->rec, enc->cur_vp)) ++calls;
+        if (cb_set_scissor_locked(enc->rec, enc->cur_sc)) ++calls;
         enc->pipe_pending = enc->vp_pending = enc->sc_pending = false;
     } else {
         // R5: what the setters left for this draw. Flushed in either mode, so a mode switch leaves nothing behind.
@@ -727,13 +737,11 @@ void apply_raster_state_locked(CypMTLRenderCommandEncoder* enc) CYP_REQUIRES_SHA
             enc->pipe_pending = false;
         }
         if (enc->vp_pending) {
-            vkCmdSetViewport(cmd, 0, 1, &enc->cur_vp);
-            ++calls;
+            if (cb_set_viewport_locked(enc->rec, enc->cur_vp)) ++calls;
             enc->vp_pending = false;
         }
         if (enc->sc_pending) {
-            vkCmdSetScissor(cmd, 0, 1, &enc->cur_sc);
-            ++calls;
+            if (cb_set_scissor_locked(enc->rec, enc->cur_sc)) ++calls;
             enc->sc_pending = false;
         }
     }
@@ -1052,6 +1060,11 @@ void push_ubo_descriptors_locked(VkCommandBuffer cmd, VkPipelineBindPoint bp, ui
     ts->add(ts->hot[kHotUboPushes], 1);
     ts->add(ts->hot[kHotUboBindings], n);
 }
+
+// 0.1.303: the AFBC storage deferral (ensure_storage_texture / migrate_bound_storage_textures) is
+// removed. Textures are created with STORAGE_BIT at creation when the guest asks for ShaderWrite
+// (dev_new_texture); the migration never fired in 0.1.301 and the drawable stayed black. BC decode
+// uses the reusable scratch arena in metal_runtime_bcn.inl instead.
 
 void bind_graphics_push_and_desc_locked(CypMTLCommandBuffer* cb, const PushConstantsData& pc,
                                         const CypMTLRenderCommandEncoder* enc = nullptr)

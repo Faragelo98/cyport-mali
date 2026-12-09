@@ -60,6 +60,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         const val EXTRA_GPU_BREADCRUMBS = "gpu_breadcrumbs"
         const val EXTRA_AB_FLAGS = "ab_flags"
         const val EXTRA_LSFG_DLL = "lsfg_dll"                 // path of the player's Lossless.dll, "" = no frame gen
+        const val EXTRA_VK_DRIVER_DIR = "vk_driver_dir"     // directory of the chosen custom Vulkan driver, "" = system
+        const val EXTRA_VK_DRIVER_LIB = "vk_driver_lib"     // HAL file name of the chosen custom driver, "" = system
         const val EXTRA_GAME_RAM_MB = "game_ram_mb"           // memory the game is told the machine has; 0 = real
         const val EXTRA_FILES_CHECK = "files_check"           // the launcher's game file check of this start, for the log
 
@@ -643,7 +645,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         L10n.load(this)  // the ":game" process: the language the launcher had when the game was started
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, true)
+        perfDiag = intent.getBooleanExtra(EXTRA_PERF_DIAG, false)
         abFlags = intent.getIntExtra(EXTRA_AB_FLAGS, 0)
         psoWarmupOnly = intent.getBooleanExtra(EXTRA_PSO_WARMUP_ONLY, false)
         live = LiveSettings.load(this)
@@ -995,6 +997,11 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         val psoWarmup = intent.getBooleanExtra(EXTRA_PSO_WARMUP, true)
         val gpuBreadcrumbs = !psoWarmupOnly && intent.getBooleanExtra(EXTRA_GPU_BREADCRUMBS, false)
         val lsfgDll = if (psoWarmupOnly) "" else intent.getStringExtra(EXTRA_LSFG_DLL) ?: ""
+        // Unlike Lossless.dll (frame generation is not part of a warm-up), the driver is not
+        // gated on psoWarmupOnly: the warm-up compiles pipelines for the driver the game will
+        // run on, and the pipeline cache is validated against that driver's UUID.
+        val vkDriverDir = intent.getStringExtra(EXTRA_VK_DRIVER_DIR) ?: ""
+        val vkDriverLib = intent.getStringExtra(EXTRA_VK_DRIVER_LIB) ?: ""
         val displayHz = (display?.refreshRate ?: 60f).let { if (it >= 24f && it <= 480f) it else 60f }
         sentDisplayHz = displayHz  // the start value goes through nativeRunGame; changes through checkDisplayRate
         CyPortJni.nativeSetFpsLimit(if (psoWarmupOnly) 0 else live.fpsLimit)
@@ -1034,6 +1041,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 displayHz,
                 abFlags,
                 gpuBreadcrumbs,
+                vkDriverDir,
+                vkDriverLib,
             )
             // The runtime is gone once nativeRunGame returned (it saved the pipeline cache and flushed the log
             // itself): nothing native may be called from here on.

@@ -62,7 +62,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_device, "heapBufferSizeAndAlignWithLength:options:", reinterpret_cast<objc::IMP>(&dev_heap_size_and_align));
     objc::register_method(g_cls_device, "heapTextureSizeAndAlignWithDescriptor:", reinterpret_cast<objc::IMP>(&dev_heap_tex_size_and_align));
     objc::register_method(g_cls_device, "newFence", reinterpret_cast<objc::IMP>(&dev_new_opaque_obj));
-    objc::register_method(g_cls_device, "newEvent", reinterpret_cast<objc::IMP>(&dev_new_opaque_obj));
+    // newEvent is registered with the other ExtraMetalTypes device methods below (dev_new_event), after the
+    // struct is defined; it is deliberately not in this early list.
     objc::register_method(g_cls_device, "newTextureWithDescriptor:", reinterpret_cast<objc::IMP>(&dev_new_texture));
     objc::register_method(g_cls_device, "newDefaultLibrary", reinterpret_cast<objc::IMP>(&dev_new_default_library));
     objc::register_method(g_cls_device, "newDefaultLibraryWithBundle:error:", reinterpret_cast<objc::IMP>(&dev_new_default_library_bundle));
@@ -113,6 +114,16 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         struct SharedEvent : objc::ObjcObject {
             CypMTLDevice* device = nullptr;
             std::atomic<uint64_t> signaled_value{0};
+        };
+        // Plain MTLEvent (device newEvent, 0.1.303): device-local, never leaves the process, so no timeline
+        // semaphore — a VkEvent mirror instead, plus the same signaled_value atomic the shared events carry, so
+        // plain waits/signals ride the same CbSyncInfo / ev_order / present-gate machinery instead of being
+        // dropped (0.1.302: counted and ignored). The VkEvent is created lazily (plain_event_vk_event); the
+        // completion thread sets it when a signal is applied, a queued wait for an unreached value resets it.
+        struct PlainEvent : objc::ObjcObject {
+            CypMTLDevice* device = nullptr;
+            std::atomic<uint64_t> signaled_value{0};
+            VkEvent vk_event = VK_NULL_HANDLE;
         };
         struct BlitEncoder : objc::ObjcObject {
             CypMTLCommandBuffer* cmd_buf = nullptr;
@@ -186,6 +197,7 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         static objc::ObjcClass*& cls_sampler_desc() { static objc::ObjcClass* p = nullptr; return p; }
         static objc::ObjcClass*& cls_sampler() { static objc::ObjcClass* p = nullptr; return p; }
         static objc::ObjcClass*& cls_shared_event() { static objc::ObjcClass* p = nullptr; return p; }
+        static objc::ObjcClass*& cls_event() { static objc::ObjcClass* p = nullptr; return p; }
         static objc::ObjcClass*& cls_blit_enc() { static objc::ObjcClass* p = nullptr; return p; }
         static objc::ObjcClass*& cls_stencil_desc() { static objc::ObjcClass* p = nullptr; return p; }
         static objc::ObjcClass*& cls_ds_desc() { static objc::ObjcClass* p = nullptr; return p; }
@@ -547,6 +559,25 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             ev->signaled_value.store(0, std::memory_order_relaxed);
             return ev;
         }
+        static void* dev_new_event(CypMTLDevice* dev, objc::SEL) {
+            auto* ev = static_cast<PlainEvent*>(objc::alloc_object(cls_event(), sizeof(PlainEvent)));
+            ev->device = dev;
+            ev->signaled_value.store(0, std::memory_order_relaxed);
+            return ev;
+        }
+        // Lazily creates a plain event's VkEvent mirror (one per event; creation is rare — the 0.1.302 run used
+        // no plain MTLEvent at all — so a single static mutex is enough).
+        static VkEvent plain_event_vk_event(PlainEvent* ev) {
+            if (!ev || !g_vk || g_vk->device() == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+            static std::mutex s_plain_ev_mtx;
+            std::lock_guard lock(s_plain_ev_mtx);
+            if (ev->vk_event != VK_NULL_HANDLE) return ev->vk_event;
+            VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+            if (vkCreateEvent(g_vk->device(), &eci, nullptr, &ev->vk_event) != VK_SUCCESS) {
+                ev->vk_event = VK_NULL_HANDLE;
+            }
+            return ev->vk_event;
+        }
         static void* cb_blit_encoder(CypMTLCommandBuffer* cb, objc::SEL) {
             auto* b = static_cast<BlitEncoder*>(objc::alloc_object(cls_blit_enc(), sizeof(BlitEncoder)));
             b->cmd_buf = cb;
@@ -674,6 +705,10 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_device, "newHeapWithDescriptor:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_heap));
     objc::register_method(g_cls_device, "newSamplerStateWithDescriptor:", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_sampler));
     objc::register_method(g_cls_device, "newSharedEvent", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_shared_event));
+    // Plain MTLEvent (0.1.303): a real object with a VkEvent mirror, not the opaque NSObject it was before —
+    // registered here, after ExtraMetalTypes is defined, not with the other device methods at the top of the file.
+    objc::register_method(g_cls_device, "newEvent", reinterpret_cast<objc::IMP>(&ExtraMetalTypes::dev_new_event));
+    ExtraMetalTypes::cls_event() = objc::register_class("CypMTLEvent", nsobj, sizeof(ExtraMetalTypes::PlainEvent));
 
     ExtraMetalTypes::cls_shared_event() = objc::register_class("CypMTLSharedEvent", nsobj, sizeof(ExtraMetalTypes::SharedEvent));
     objc::register_method(ExtraMetalTypes::cls_shared_event(), "device", reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::SharedEvent* e, objc::SEL) -> void* { return e ? e->device : nullptr; }));
@@ -682,6 +717,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (!e) return;
         ev_order::on_cpu_signal(e, v);
         set_shared_event_value(e, &e->signaled_value, v);
+        // Mirror onto the GPU counter (0.1.303): a GPU wait attached to a later submit can observe the value
+        // without the completion thread. No-op when the event has no timeline semaphore yet.
+        timeline_cpu_signal(e, v);
     }));
     // Listener blocks run on the GPU completion thread (or immediately when the value is already reached);
     // the MTLSharedEventListener's dispatch queue is not used.
@@ -897,14 +935,45 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         if (bcn::Kind bk; bcn::upload_kind(t, bk)) {
             const bool is3d = t->vk_img.depth > 1;
             const uint32_t dn = is3d ? static_cast<uint32_t>(std::max<uint64_t>(1, region.size.depth)) : 1u;
+            // 0.1.308: a transcoded texture re-encodes its BC blocks as ASTC 4x4 on the CPU into the staging
+            // buffer's ASTC area — no dispatch, no barriers, no pipeline, for any size (the transcode is a
+            // per-block CPU loop; a cache hit reads the ASTC blocks from <data_dir>/astc_cache instead).
+            const bool transcode = bcn::upload_transcoded(t, bk);
+            if (transcode) {
+                // The ASTC copy writes whole 4x4 blocks: the region's offset must be block-aligned and its
+                // extent block-aligned or reaching the mip edge (the Vulkan edge exception for compressed
+                // copies). A partial, unaligned region cannot be uploaded into an ASTC image — skip it
+                // (logged; the texture keeps its previous contents, like plan()'s skips). The game's
+                // streaming uploads whole mips, so this should not happen. (The shift is clamped: a mip
+                // level can never reach 32, but a shift by >= 32 is UB.)
+                const uint32_t mip_shift = std::min<uint32_t>(t->view_base_mip + static_cast<uint32_t>(level), 31);
+                const uint32_t mip_w = std::max<uint32_t>(1, static_cast<uint32_t>(t->width) >> mip_shift);
+                const uint32_t mip_h = std::max<uint32_t>(1, static_cast<uint32_t>(t->height) >> mip_shift);
+                const bool w_ok = (region.size.width % 4 == 0) ||
+                                  (region.origin.x + region.size.width >= mip_w);
+                const bool h_ok = (region.size.height % 4 == 0) ||
+                                  (region.origin.y + region.size.height >= mip_h);
+                if (region.origin.x % 4 != 0 || region.origin.y % 4 != 0 || !w_ok || !h_ok) {
+                    static std::atomic<uint32_t> s_warn{0};
+                    if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        CYP_LOGW(kTag, "ASTC transcode: partial unaligned region %llux%llu at %llu,%llu of mip "
+                                 "%llux%llu skipped (ASTC copies need whole 4x4 blocks)",
+                                 static_cast<unsigned long long>(region.size.width),
+                                 static_cast<unsigned long long>(region.size.height),
+                                 static_cast<unsigned long long>(region.origin.x),
+                                 static_cast<unsigned long long>(region.origin.y),
+                                 static_cast<unsigned long long>(mip_w), static_cast<unsigned long long>(mip_h));
+                    }
+                    return;
+                }
+            }
             bcn::Job job;
             uint64_t in_bytes = 0;
             // Planned with address 0 for the checks; the staging address is filled in below.
-            const uint64_t out_bytes = bcn::plan(bk, 0, bytes_per_row, is3d ? bytes_per_image : 0, region.size.width,
-                                                 region.size.height, dn, job, in_bytes);
-            const VkPipeline pipe = out_bytes ? bcn::pipeline(bk.mode) : VK_NULL_HANDLE;
-            if (pipe == VK_NULL_HANDLE) return;  // logged
-            const uint64_t out_off = (in_bytes + 255) & ~uint64_t(255);
+            uint64_t out_bytes = bcn::plan(bk, 0, bytes_per_row, is3d ? bytes_per_image : 0, region.size.width,
+                                           region.size.height, dn, job, in_bytes, transcode);
+            if (out_bytes == 0) return;  // logged by plan
+            uint64_t out_off = (in_bytes + 255) & ~uint64_t(255);
             vk::VkAllocatedBuffer staging{};
             if (!staging_acquire(out_off + out_bytes, staging) || staging.device_address == 0) {
                 if (staging.buffer != VK_NULL_HANDLE) staging_recycle(staging);
@@ -912,8 +981,49 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 return;
             }
             std::memcpy(staging.mapped, bytes, static_cast<size_t>(in_bytes));
-            job.src_addr = staging.device_address;
-            job.dst_addr = staging.device_address + out_off;
+            bool cpu_done = false;
+            if (transcode) {
+                cpu_done = bcn::transcode_region(bk, job, static_cast<const uint8_t*>(bytes), in_bytes,
+                                                 static_cast<uint8_t*>(staging.mapped) + out_off,
+                                                 static_cast<uint32_t>(region.size.width),
+                                                 static_cast<uint32_t>(region.size.height), t->mtl_pixel_format,
+                                                 t->view_base_mip + static_cast<uint32_t>(level));
+            }
+            VkPipeline pipe = VK_NULL_HANDLE;
+            if (!cpu_done) {
+                if (transcode) {
+                    // The transcode failed (unreachable for eligible modes: decode_block only fails for BC6H)
+                    // — fall back to the exact GPU decode: re-plan and re-acquire a staging sized for the
+                    // decoded texels (4x the ASTC size).
+                    staging_recycle(staging);
+                    const uint64_t exact_bytes = bcn::plan(bk, 0, bytes_per_row, is3d ? bytes_per_image : 0,
+                                                           region.size.width, region.size.height, dn, job, in_bytes);
+                    if (exact_bytes == 0) return;  // logged by plan
+                    out_bytes = exact_bytes;  // the note() below reports the decoded size, not the ASTC size
+                    out_off = (in_bytes + 255) & ~uint64_t(255);
+                    if (!staging_acquire(out_off + exact_bytes, staging) || staging.device_address == 0) {
+                        if (staging.buffer != VK_NULL_HANDLE) staging_recycle(staging);
+                        bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    std::memcpy(staging.mapped, bytes, static_cast<size_t>(in_bytes));
+                } else {
+                    // Tiny mips (<=16x16) decode on the CPU into the staging buffer's decoded area: no dispatch,
+                    // no barriers, no pipeline. BC6H stays on the GPU (its half-float endpoint math is not proven
+                    // bit-exact on the CPU; see metal_runtime_bcn.inl).
+                    cpu_done = bcn::cpu::decode_region(job, static_cast<const uint8_t*>(bytes),
+                                                       static_cast<uint8_t*>(staging.mapped) + out_off);
+                }
+            }
+            if (!cpu_done) {
+                pipe = bcn::pipeline(bk.mode);
+                if (pipe == VK_NULL_HANDLE) {  // logged; the staging goes back, the texture keeps old contents
+                    staging_recycle(staging);
+                    return;
+                }
+                job.src_addr = staging.device_address;
+                job.dst_addr = staging.device_address + out_off;
+            }
             VkBufferImageCopy bic{};
             bic.bufferOffset = out_off;
             bic.bufferRowLength = job.blocks_x * 4u;
@@ -931,15 +1041,25 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                     g_init_staging.push_back(staging);
                     return;
                 }
-                bcn::record(ic, pipe, job);
+                // Batched: consecutive decodes for one texture share one barrier pair (record_batched opens the
+                // batch on the first, close_batch in record_init_images_locked closes it before the copies).
+                if (!cpu_done) bcn::record_batched(ic, pipe, job);
                 init_image_upload_locked(t->vk_img.image, VK_IMAGE_ASPECT_COLOR_BIT, t->vk_img.mip_levels,
                                          t->vk_img.array_layers, layout_now(t->vk_img), tex_home_layout(t),
                                          staging.buffer, bic);
                 g_init_staging.push_back(staging);
                 set_layout(t->vk_img, tex_home_layout(t));
             }
-            bcn::note("replaceRegion", bk, job, in_bytes, out_bytes,
-                      bcn::g_stat_replace.fetch_add(1, std::memory_order_relaxed) + 1);
+            if (cpu_done) {
+                if (transcode) {
+                    bcn::note_astc("replaceRegion", bk, job, in_bytes, out_bytes);
+                } else {
+                    bcn::note_cpu("replaceRegion", bk, job, in_bytes, out_bytes);
+                }
+            } else {
+                bcn::note("replaceRegion", bk, job, in_bytes, out_bytes,
+                          bcn::g_stat_replace.fetch_add(1, std::memory_order_relaxed) + 1);
+            }
             return;
         }
         uint32_t blk_bytes = 4, blk_dim = 1;
@@ -1422,6 +1542,9 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 pe->cmd_buf->compute_desc_bound = false;
                 pe->cmd_buf->cur_prim_topology = -1;
                 pe->cmd_buf->cur_prim_restart = -1;
+                // 0.1.303 TBDR: the viewport/scissor cache follows the same rule (see
+                // apply_raster_state_locked): what the secondaries left in the primary is unknown.
+                cb_invalidate_vp_sc_locked(pe->cmd_buf);
             }
             delete subs;
         }
@@ -1493,30 +1616,49 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
     objc::register_method(g_cls_cmd_buf, "pushDebugGroup:", reinterpret_cast<objc::IMP>(+[](CypMTLCommandBuffer*, objc::SEL, void*) {}));
     objc::register_method(g_cls_cmd_buf, "popDebugGroup", reinterpret_cast<objc::IMP>(+[](CypMTLCommandBuffer*, objc::SEL) {}));
     // The value is applied when the GPU finished this command buffer (completion thread), not at encode
-    // time: CPU code polling signaledValue / listeners must not see it before the GPU work is done.
+    // time: CPU code polling signaledValue / listeners must not see it before the GPU work is done. Shared
+    // events also get a timeline-semaphore signal op on the submit (0.1.303); plain MTLEvents ride the same
+    // CbSyncInfo and get their VkEvent mirror set by the completion thread instead.
     objc::register_method(g_cls_cmd_buf, "encodeSignalEvent:value:", reinterpret_cast<objc::IMP>(+[](CypMTLCommandBuffer* cb, objc::SEL, ExtraMetalTypes::SharedEvent* ev, uint64_t val) {
         if (ev && ev->isa == ExtraMetalTypes::cls_shared_event()) {
-            cb_queue_event_signal(cb, ev, &ev->signaled_value, val);
+            cb_queue_event_signal(cb, ev, &ev->signaled_value, val, true, VK_NULL_HANDLE);
+        } else if (ev && ev->isa == ExtraMetalTypes::cls_event()) {
+            auto* pev = reinterpret_cast<ExtraMetalTypes::PlainEvent*>(ev);
+            cb_queue_event_signal(cb, ev, &pev->signaled_value, val, false,
+                                  ExtraMetalTypes::plain_event_vk_event(pev));
         } else if (ev) {
-            ev_order::g_plain_signals.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent): ignored
+            ev_order::g_plain_signals.fetch_add(1, std::memory_order_relaxed);  // unknown event object: ignored
         }
     }));
     // Same-queue waits are satisfied by submission order (every command buffer starts with a full
     // memory barrier); a value only the CPU will set later cannot be waited for on the GPU here. Since 0.1.242 the
     // present of such a command buffer is held until the value is reached (PresentGate, ev_order::on_commit).
+    // Since 0.1.303 a wait for a value an earlier submission already signalled on the GPU also rides on the
+    // submit as a timeline-semaphore wait (timeline_attach_wait); anything else keeps the present gate. Plain
+    // MTLEvents take the same path (no timeline semaphore: device-local, VkEvent mirror instead).
     objc::register_method(g_cls_cmd_buf, "encodeWaitForEvent:value:", reinterpret_cast<objc::IMP>(+[](CypMTLCommandBuffer* cb, objc::SEL, ExtraMetalTypes::SharedEvent* ev, uint64_t val) {
-        if (ev && ev->isa != ExtraMetalTypes::cls_shared_event()) {
-            ev_order::g_plain_waits.fetch_add(1, std::memory_order_relaxed);  // MTLEvent (newEvent): ignored
+        std::atomic<uint64_t>* value = nullptr;
+        bool shared = false;
+        VkEvent vk_event = VK_NULL_HANDLE;
+        if (ev && ev->isa == ExtraMetalTypes::cls_shared_event()) {
+            value = &ev->signaled_value;
+            shared = true;
+        } else if (ev && ev->isa == ExtraMetalTypes::cls_event()) {
+            auto* pev = reinterpret_cast<ExtraMetalTypes::PlainEvent*>(ev);
+            value = &pev->signaled_value;
+            vk_event = ExtraMetalTypes::plain_event_vk_event(pev);
+        } else if (ev) {
+            ev_order::g_plain_waits.fetch_add(1, std::memory_order_relaxed);  // unknown event object: ignored
             return;
         }
-        if (ev) cb_queue_event_wait(cb, ev, &ev->signaled_value, val);
-        if (ev && ev->signaled_value.load(std::memory_order_acquire) < val) {
+        if (ev) cb_queue_event_wait(cb, ev, value, val, shared, vk_event);
+        if (ev && value->load(std::memory_order_acquire) < val) {
             static std::atomic<uint32_t> s_log{0};
             if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
                 CYP_LOGI(kTag, "encodeWaitForEvent: event %p value %llu not signalled yet at encode time (current %llu); "
                          "relying on queue order (a present behind it waits for the value)", static_cast<void*>(ev),
                          static_cast<unsigned long long>(val),
-                         static_cast<unsigned long long>(ev->signaled_value.load(std::memory_order_relaxed)));
+                         static_cast<unsigned long long>(value->load(std::memory_order_relaxed)));
             }
         }
     }));
@@ -1659,10 +1801,17 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
         // temporary Private buffer first, which then is the source of the copy below (texels, not blocks).
         if (bcn::Kind bk; bcn::upload_kind(dst, bk)) {
             const uint32_t dn = dst->vk_img.depth > 1 ? static_cast<uint32_t>(std::max<uint64_t>(1, ssize.depth)) : 1u;
+            // 0.1.308: a transcoded texture re-encodes its BC blocks as ASTC 4x4 on the CPU into the temp
+            // buffer (no dispatch) — but only when the source is host-readable. A GPU-written source cannot
+            // be transcoded on the CPU (its blocks are not readable yet), and the GPU decode cannot target
+            // an ASTC image, so such an upload is skipped (logged; the texture keeps its previous contents).
+            // The copy below is always the full texture, so the ASTC block-alignment rule is met by the
+            // Vulkan edge exception (offset 0, extent = image size).
+            const bool transcode = bcn::upload_transcoded(dst, bk);
             bcn::Job job;
             uint64_t in_bytes = 0;
             const uint64_t out_bytes = bcn::plan(bk, src->vk_buf.device_address + soff, sbpr, sbpi, ssize.width,
-                                                 ssize.height, dn, job, in_bytes);
+                                                 ssize.height, dn, job, in_bytes, transcode);
             if (out_bytes == 0) return;  // logged
             if (soff + in_bytes > src->vk_buf.size) {
                 bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
@@ -1674,27 +1823,94 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                 }
                 return;
             }
-            const VkPipeline pipe = bcn::pipeline(bk.mode);
-            // Private, not zeroed (the shader writes every byte). zero_from != 0 keeps a host mapping (new_mtl_buffer);
-            // on the phones this path is for (Mali) that memory type is device-local as well.
-            CypMTLBuffer* dec = pipe != VK_NULL_HANDLE ? new_mtl_buffer(dst->device, out_bytes, 0x20, out_bytes)
-                                                       : nullptr;
-            if (!dec || dec->vk_buf.buffer == VK_NULL_HANDLE || dec->vk_buf.device_address == 0) {
-                if (dec) objc::release_object(dec);
-                bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
-                return;  // pipeline failure logged; a failed allocation is logged by new_mtl_buffer
+            // BC texture stored decoded (driver without BC, metal_runtime_bcn.inl): the blocks are decoded into a
+            // reusable scratch arena first (bcn::scratch_acquire: one Private storage buffer per command buffer,
+            // bump-allocated per decode), which then is the source of the copy below (texels, not blocks). A decode
+            // the arena cannot serve falls back to a per-decode Private buffer, as before. A transcoded texture
+            // writes ASTC blocks into the same buffer instead of decoded texels.
+            CypMTLBuffer* dec = nullptr;
+            uint64_t dec_off = 0;
+            bool dec_scratch = false;
+            if (bcn::scratch_acquire(be->cmd_buf, dst->device, out_bytes, dec, dec_off)) {
+                dec_scratch = true;
+            } else {
+                // Private, not zeroed (the shader writes every byte). zero_from != 0 keeps a host mapping
+                // (new_mtl_buffer); on the phones this path is for (Mali) that memory type is device-local as well.
+                dec = new_mtl_buffer(dst->device, out_bytes, 0x20, out_bytes);
+                if (!dec || dec->vk_buf.buffer == VK_NULL_HANDLE || dec->vk_buf.device_address == 0) {
+                    if (dec) objc::release_object(dec);
+                    bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return;  // a failed allocation is logged by new_mtl_buffer
+                }
             }
-            job.dst_addr = dec->vk_buf.device_address;
+            bool cpu_done = false;
+            if (transcode) {
+                if (src->vk_buf.mapped == nullptr || dec->vk_buf.mapped == nullptr) {
+                    static std::atomic<uint32_t> s_warn{0};
+                    if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+                        CYP_LOGW(kTag, "ASTC transcode: blit upload of %s skipped: the source buffer is not "
+                                 "host-readable (GPU-written source); the texture keeps its previous contents",
+                                 mtl_pixel_format_name(dst->mtl_pixel_format));
+                    }
+                    if (!dec_scratch) objc::release_object(dec);
+                    bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                cpu_done = bcn::transcode_region(bk, job, static_cast<const uint8_t*>(src->vk_buf.mapped) + soff,
+                                                 in_bytes, static_cast<uint8_t*>(dec->vk_buf.mapped) + dec_off,
+                                                 static_cast<uint32_t>(ssize.width),
+                                                 static_cast<uint32_t>(ssize.height), dst->mtl_pixel_format,
+                                                 dst->view_base_mip + static_cast<uint32_t>(dlevel));
+            } else {
+                // Tiny mips (<=16x16) decode on the CPU into the temp buffer when the source is host-readable: no
+                // dispatch, no barriers. The source is a CPU-filled staging buffer — the game's texture streaming
+                // uploads come from disk — so a mapped source holds the blocks now; a source the GPU wrote in this
+                // command buffer would read stale here, so an unmapped source stays on the GPU. BC6H stays on the
+                // GPU as well (see metal_runtime_bcn.inl).
+                cpu_done =
+                    src->vk_buf.mapped != nullptr && dec->vk_buf.mapped != nullptr &&
+                    bcn::cpu::decode_region(job, static_cast<const uint8_t*>(src->vk_buf.mapped) + soff,
+                                            static_cast<uint8_t*>(dec->vk_buf.mapped) + dec_off);
+            }
+            VkPipeline pipe = VK_NULL_HANDLE;
+            if (!cpu_done) {
+                if (transcode) {
+                    // The transcode failed (unreachable for eligible modes: decode_block only fails for BC6H) —
+                    // the GPU decode cannot target an ASTC image, so skip instead of decoding into it.
+                    if (!dec_scratch) objc::release_object(dec);
+                    bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                pipe = bcn::pipeline(bk.mode);
+                if (pipe == VK_NULL_HANDLE) {  // logged
+                    if (!dec_scratch) objc::release_object(dec);
+                    bcn::g_stat_skipped.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+                job.dst_addr = dec->vk_buf.device_address + dec_off;
+            }
             {
                 RecOrExclusive cmd_lock(be->cmd_buf, blit_needs_exclusive(dst), kExBlitUpload);
-                flush_compute_writes_locked(be->cmd_buf);  // closes an open upload run, flushes deferred work
-                bcn::record(be->cmd_buf->cmd, pipe, job);
-                adopt_cb_transient(be->cmd_buf, dec, /*returned_to_game=*/false);  // freed once the buffer completed
+                if (!cpu_done) {
+                    flush_compute_writes_locked(be->cmd_buf);  // closes an open upload run, flushes deferred work
+                    bcn::record_single(be->cmd_buf->cmd, pipe, job);
+                }
+                // A scratch arena stays owned by bcn (reused by the next decode into this command buffer); a
+                // per-decode buffer is freed once the buffer completed.
+                if (!dec_scratch) adopt_cb_transient(be->cmd_buf, dec, /*returned_to_game=*/false);
             }
-            bcn::note("blit", bk, job, in_bytes, out_bytes,
-                      bcn::g_stat_blits.fetch_add(1, std::memory_order_relaxed) + 1);
+            if (cpu_done) {
+                if (transcode) {
+                    bcn::note_astc("blit", bk, job, in_bytes, out_bytes);
+                } else {
+                    bcn::note_cpu("blit", bk, job, in_bytes, out_bytes);
+                }
+            } else {
+                bcn::note("blit", bk, job, in_bytes, out_bytes,
+                          bcn::g_stat_blits.fetch_add(1, std::memory_order_relaxed) + 1);
+            }
             src = dec;
-            soff = 0;
+            soff = dec_off;
             sbpr = job.dst_row;
             sbpi = job.dst_slice;
         }
@@ -2711,12 +2927,31 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             cs_tg_stats::count_indirect(tg);
             vkCmdDispatchIndirect(enc->cmd_buf->cmd, ibuf->vk_buf.buffer, ioff);
             enc->cmd_buf->compute_finish_pending = true;
+            // 0.1.303 TBDR: an indirect dispatch's bound resources join the dirty set like a direct
+            // one's (its own prologue never skips — the args buffer may be written at an offset the
+            // exact-address set cannot match — but a later direct dispatch reading what it wrote
+            // still gets its barrier through this set).
+            compute_dirty_note_dispatch_locked(enc->cmd_buf, enc->cs_args);
             if (g_bc_forensic) flush_compute_writes_locked(enc->cmd_buf);
             if (bc_wanted(enc->cmd_buf)) {
                 breadcrumb(enc->cmd_buf, enc->cmd_buf->cmd,
                            "dispatchIndirect " + trace_fn_tag(enc->active_pso->fn) + " tg=" + std::to_string(tg.width) + "x" +
                                std::to_string(tg.height) + "x" + std::to_string(tg.depth),
                            ibuf->vk_buf.device_address + ioff);
+            }
+            if (g_dispatch_bc_record_only) {
+                DispatchBcInfo in;
+                char d[224];
+                std::snprintf(d, sizeof(d), "dispatchIndirect %s tg=%llux%llux%llu",
+                              trace_fn_tag(enc->active_pso->fn).c_str(),
+                              static_cast<unsigned long long>(tg.width), static_cast<unsigned long long>(tg.height),
+                              static_cast<unsigned long long>(tg.depth));
+                in.desc = d;
+                in.kind = 2;
+                in.indirect_addr = ibuf->vk_buf.device_address + ioff;
+                in.indirect_off = ioff;
+                fill_dispatch_enc(in, enc);
+                record_dispatch_locked(std::move(in));
             }
         }));
     objc::register_method(g_cls_compute_enc, "pushDebugGroup:", reinterpret_cast<objc::IMP>(+[](CypMTLComputeCommandEncoder*, objc::SEL, void*) {}));

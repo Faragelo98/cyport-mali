@@ -3,7 +3,7 @@
 // Usage: relax_spv <in_dir> <out_dir> [name_filter]
 // Runs relax_precision_spirv() over every fragment / compute module (*_fs_* / *_cs_* .spv, as written by
 // run_air_corpus.py) and writes the decorated module to <out_dir>; one TSV line per file:
-//   <file>\t<candidates>\t<relaxed>
+//   <file>\t<candidates>\t<relaxed>\t<kept_range>\t<kept_sink>
 // Run spirv-val on <out_dir> afterwards (run_relax_spv.py does both).
 
 #include <cstdarg>
@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
         done += st.relaxed;
         std::ofstream o(out_dir / n, std::ios::binary);
         o.write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(words.size() * 4));
-        std::printf("%s\t%u\t%u\n", n.c_str(), st.candidates, st.relaxed);
+        std::printf("%s\t%u\t%u\t%u\t%u\n", n.c_str(), st.candidates, st.relaxed, st.kept_range, st.kept_sink);
     }
     std::fprintf(stderr, "%llu modules, %llu did not parse, %llu of %llu float operations relaxed\n", files, bad, done,
                  cand);

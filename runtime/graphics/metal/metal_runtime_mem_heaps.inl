@@ -11,19 +11,31 @@
 // makeAliasable calls came in the first seconds). Now a resource from an automatic heap (MTLHeapTypeAutomatic) is bound
 // into memory blocks that heap owns:
 // - blocks of up to kChunk (a smaller heap: its declared size; a larger resource: its own size), allocated when the
-//   resource fits none of the heap's blocks of its memory type (the type it would get on its own);
+//   resource fits none of the heap's blocks of its memory type (the type it would get on its own). A block is
+//   usually a slice of a pre-allocated 64 MiB heap slab (vk_context, 0.1.303): one vkAllocateMemory per slab, not
+//   one per block, so the redDispatcher threads stop paying up to 133 ms a block while the world streams in
+//   (log 221842: the 600 MiB heap held 7,817 blocks, most of them one small resource each). A block the slabs
+//   cannot serve (bigger than a slab, or an alignment above 64 KiB) keeps its own allocation, as before;
 // - first fit in the block's free list, at the resource's alignment and bufferImageGranularity;
-// - makeAliasable gives the range back at once (Metal: later allocations from the heap may alias the resource). The
-//   game orders GPU work on aliased resources itself, and the runtime's barriers are global memory barriers, not per
-//   resource, so nothing in the runtime depends on two resources having different memory;
+// - makeAliasable enqueues the range on the retirement queue (0.1.303): it returns to the free list only once
+//   the GPU passed the work submitted before the call (a RetireTicket today; a timeline value once worker 1's
+//   semaphores land). The game orders GPU work on aliased resources itself, and the runtime's barriers are global
+//   memory barriers, not per resource, so nothing in the runtime depends on two resources having different memory;
 // - a released resource gives its range back when it is destroyed (after its RetireTicket: the GPU is done with it). A
 //   block with nothing bound is freed once its heap is gone, or at once when it lies beyond the heap's declared size.
 // A new buffer whose range overlaps a resource made aliasable but still alive is not zeroed: the memset / GPU fill
 // would land before GPU work still using the old resource (Metal does not clear heap memory either).
 // Placement heaps (explicit offsets) and sparse heaps keep one allocation per resource (the game makes neither).
-// EXPERIMENTAL, off by default: 0.1.177 / 0.1.178 had it on and a run showed garbage on world textures (log 212245,
-// docs/optimization-audit-4.md P6). Marker cyport_heap_placement turns placement on, the word "alias" in it also
-// makeAliasable; the "Heap makeAliasable" / "Heap alias use" lines say what the game aliases with what.
+// Placement is on by default below 10 GiB of game memory (configure_metal's low-memory default; the marker file
+// cyport_heap_placement also turns it on, the word "off" in it turns even the default off). 0.1.177 / 0.1.178 had
+// it on and a run showed garbage on world textures (log 212245, docs/optimization-audit-4.md P6): reused memory
+// that was not zeroed. Two safeguards since then: a freed image range is marked dirty and the next texture placed
+// over it gets its zero deferred to creation (pending_zero, like the sub-allocated textures: filled in the init
+// batch only if replaceRegion copies do not cover the whole texture first) — buffers are not zeroed there, a new
+// buffer is zeroed at creation in new_mtl_buffer and zeroing a mapped one here could clobber data the game
+// CPU-writes after creation — and aliasing stays off by default: the word "alias" in the marker is what makes
+// makeAliasable give memory back to the heap, so no new resource is ever placed over a live aliasable one unless
+// the player opts in. The "Heap makeAliasable" / "Heap alias use" lines say what the game aliases with what.
 namespace heapmem {
 
 constexpr VkDeviceSize kChunk = 32ULL << 20;
@@ -60,12 +72,20 @@ struct AliasRange {
 
 struct Block {
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize base = 0;       // offset of this block in its VkDeviceMemory (0: its own allocation)
+    bool slab_backed = false;    // from a 64 MiB heap slab (vk_context): its memory may hold stale data
+    VkBuffer zero_buf = VK_NULL_HANDLE;  // over the whole block (TRANSFER_DST): zeroing freed ranges before reuse
     uint32_t type = 0;
     VkDeviceSize size = 0;
     void* mapped = nullptr;
     bool overflow = false;  // beyond the heap's declared size: freed as soon as nothing is bound to it
     uint32_t bound = 0;     // Vulkan objects bound to it, aliasable ones included
     std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> length, coalesced
+    // Ranges holding a destroyed image's data (0.1.303, heap): a new image placed over one starts dirty and gets
+    // its zero deferred to creation (pending_zero, like the texture pool's PendingTexZero) instead of a fill here.
+    // Ranges under a live buffer stay marked (a buffer may or may not zero itself; the mark is conservative).
+    // Disjoint from nothing in particular: dirty ranges are free ranges, except the parts a live buffer sits on.
+    std::map<VkDeviceSize, VkDeviceSize> dirty;  // offset -> length, coalesced
     std::vector<AliasRange> alias_live;         // aliasable resources still alive
 };
 struct Heap {
@@ -87,6 +107,7 @@ struct Placed {
     Block* block = nullptr;
     VkDeviceSize off = 0, size = 0;
     bool returned = false;  // makeAliasable gave the range back
+    bool is_buffer = false;  // MemoryPlaceRequest::is_buffer: a buffer, not an image
     Desc desc;
 };
 struct Stats {
@@ -96,21 +117,86 @@ struct Stats {
     uint64_t blocks = 0, block_bytes = 0, free_bytes = 0, overflow_bytes = 0, blocks_freed = 0;
     uint64_t alias_ranges = 0, alias_bytes = 0;                 // ranges makeAliasable gave back (run)
     uint64_t over_alias = 0, over_alias_bytes = 0;              // placements over a live aliasable resource (run)
-    uint64_t fb_heap = 0, fb_dedicated = 0, fb_alloc = 0, fb_map = 0, prefers_dedicated = 0, errors = 0;
+    uint64_t zeroed = 0, zeroed_bytes = 0;                      // freed ranges zeroed before reuse (run)
+    uint64_t dirty_marked = 0, dirty_marked_bytes = 0;         // freed image ranges marked dirty, not filled (run)
+    uint64_t dirty_claimed = 0, dirty_claimed_bytes = 0;        // dirty ranges a new image took over (run)
+    uint64_t retire_drained = 0, retire_dropped = 0;           // retirement queue: applied / refused (queue full)
+    uint64_t fb_heap = 0, fb_dedicated = 0, fb_alloc = 0, fb_map = 0, fb_zero_buf = 0, prefers_dedicated = 0, errors = 0;
 };
 
 std::atomic<bool> g_on{false};     // MetalDebugOptions::heap_placement (marker cyport_heap_placement)
 std::atomic<bool> g_alias{false};  // MetalDebugOptions::heap_aliasing (the word "alias" in that marker)
 std::atomic<bool> g_small_chunks{false};  // MetalDebugOptions::heap_small_blocks (the low-memory default)
+std::atomic<uint32_t> g_no_zero_types{0};  // memory types a zeroing buffer cannot be bound to (not placed)
 std::atomic<bool> g_any{false};  // something was placed: the release path and makeAliasable look resources up
 std::mutex g_mtx;                // guards everything below; taken after g_vk_cmd_mtx, never before it
 std::unordered_map<const void*, std::shared_ptr<Heap>> g_heaps;  // automatic MTLHeaps the game holds
 std::unordered_map<uint64_t, Placed> g_placed;                    // VkBuffer / VkImage handle -> its range
 Stats g_st;
+// Retirement queue (0.1.303, heap): ranges makeAliasable gave back and ranges a destroyed resource freed wait
+// here until the GPU is done with them, then return to the free list. Completion is the fence-based RetireTicket
+// that exists today (make_retire_ticket / retire_ticket_ready: g_completed_seq, advanced when the completion
+// thread passes a submit's fence); no timeline-semaphore code is involved. Migration once worker 1's timeline
+// semaphores land: take the submit sequence at enqueue (g_last_submitted_seq) instead of a RetireTicket, and
+// retire when g_completed_seq reaches it — retire_ticket_ready already reduces to exactly that check once its
+// seq_target is set, so only the enqueue and the ready test change. Never set VK_IMAGE_CREATE_ALIAS_BIT on images
+// (0.1.177/0.1.178: aliasing through the image flag showed garbage on world textures); the queue is what makes
+// reuse safe, not the flag. A freed range enters with the release's ticket (already proven by reap), so it drains
+// at once; a makeAliasable range enters with a fresh ticket and waits for the GPU. If the GPU never completes,
+// entries stay queued (bounded by kRetireMax; makeAliasable then refuses and keeps the memory, the safe fallback)
+// and the heap grows new blocks instead — the game is already wedged in that state, since reap's own tickets
+// would never become ready either.
+struct RetireEntry {
+    Placed placed;            // the range (its Heap shared_ptr keeps the heap — and the block — alive)
+    RetireTicket ticket;      // taken at enqueue; ready = the GPU passed the work submitted before it
+    bool alias = false;       // true: makeAliasable (resource still alive in g_placed); false: a freed range
+    uint64_t handle = 0;      // alias entries: the resource's handle (liveness check at drain time)
+};
+std::vector<RetireEntry> g_retire;  // under g_mtx; drained by place() / give_back() / make_aliasable()
+constexpr size_t kRetireMax = 8192;  // makeAliasable entries at once; freed entries bypass it (proven tickets)
+
+// Removes g_retire[i] by moving the last element into its place (a plain pop when it is the last: a
+// self-move-assign would leave the entry in an unspecified state).
+void retire_erase_locked(size_t i) {
+    if (i + 1 < g_retire.size()) g_retire[i] = std::move(g_retire.back());
+    g_retire.pop_back();
+}
+
+// Removes the queued entry for (block, off), if one is waiting — the resource is being destroyed, and its release
+// ticket already proved the GPU is done, so the range may come back now instead of at the entry's ticket.
+bool take_retire_entry_locked(Block* block, VkDeviceSize off, Placed& out) {
+    for (size_t i = 0; i < g_retire.size(); ++i) {
+        RetireEntry& e = g_retire[i];
+        if (e.placed.block == block && e.placed.off == off) {
+            out = std::move(e.placed);
+            retire_erase_locked(i);
+            return true;
+        }
+    }
+    return false;
+}
 thread_local const void* t_heap = nullptr;  // the MTLHeap a resource is being made from (heap_new_buf / heap_new_tex)
 thread_local bool t_over_alias = false;     // this thread's last placement overlaps a live aliasable resource
 thread_local uint64_t t_last_handle = 0;    // ... its handle, and the aliasable resources it overlaps (log)
 thread_local std::string t_over_what;
+// The range the last place() on this thread took over a dirty range (0.1.303, heap): new_mtl_texture reads it right
+// after create_image and registers the texture's deferred zero (pending_tex_zero_add_locked) with it. Set only for
+// images; cleared at every place() entry and on cancel(), so a stale value can never leak into another creation.
+// Only meaningful while t_heap is set (a heap creation); other textures never read it.
+thread_local bool t_needs_zero = false;
+thread_local VkBuffer t_zero_whole = VK_NULL_HANDLE;  // the block's zeroing buffer
+thread_local VkDeviceSize t_zero_off = 0, t_zero_size = 0;  // the placed range in it
+
+// The pending zero for the texture this thread just placed, if its range was dirty. No locks: thread-local, read
+// by new_mtl_texture in the same call as place(). False when the range was clean (fresh device memory or already
+// zeroed): the texture needs no creation fill.
+bool pending_zero_for(VkBuffer& whole, VkDeviceSize& off, VkDeviceSize& size) {
+    if (!t_needs_zero || t_zero_whole == VK_NULL_HANDLE || t_zero_size == 0) return false;
+    whole = t_zero_whole;
+    off = t_zero_off;
+    size = t_zero_size;
+    return true;
+}
 
 // Sets t_heap for the duration of a heap's newBuffer / newTexture call.
 struct Scope {
@@ -167,6 +253,57 @@ void give_range(Block& b, VkDeviceSize off, VkDeviceSize size) {
     g_st.free_bytes += size;
 }
 
+// --- Dirty ranges (0.1.303, heap) ---------------------------------------------------------------
+// A freed image range holds the dead texture's data until a new texture proves it overwrites the whole range
+// (PendingTexZero) or gets its creation fill. The dirty set tracks those ranges per block, coalesced like the
+// free list; a range under a live buffer stays marked (the buffer may or may not have zeroed itself).
+bool dirty_overlaps(Block& b, VkDeviceSize off, VkDeviceSize size) {
+    const VkDeviceSize end = off + size;
+    auto next = b.dirty.lower_bound(off);
+    if (next != b.dirty.end() && next->first < end) return true;
+    if (next != b.dirty.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second > off) return true;
+    }
+    return false;
+}
+
+// A new image took [off, off+size): the dirty parts under it belong to that image's pending zero now.
+void dirty_consume(Block& b, VkDeviceSize off, VkDeviceSize size) {
+    const VkDeviceSize end = off + size;
+    auto it = b.dirty.lower_bound(off);
+    if (it != b.dirty.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second > off) it = prev;
+    }
+    while (it != b.dirty.end() && it->first < end) {
+        const VkDeviceSize ds = it->first, de = it->first + it->second;
+        it = b.dirty.erase(it);
+        if (ds < off) b.dirty[ds] = off - ds;
+        if (de > end) b.dirty[end] = de - end;
+    }
+}
+
+// A freed image range goes back dirty (give_back, retire drain): the next image placed over it registers its
+// pending zero. Coalescing insert; a range already dirty stays dirty.
+void dirty_mark(Block& b, VkDeviceSize off, VkDeviceSize size) {
+    VkDeviceSize begin = off, end = off + size;
+    auto next = b.dirty.lower_bound(off);
+    if (next != b.dirty.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second >= begin) {
+            begin = prev->first;
+            end = std::max(end, prev->first + prev->second);
+            b.dirty.erase(prev);
+        }
+    }
+    while (next != b.dirty.end() && next->first <= end) {
+        end = std::max(end, next->first + next->second);
+        next = b.dirty.erase(next);
+    }
+    b.dirty[begin] = end - begin;
+}
+
 void free_block(Heap& h, Block* b) {
     VkDeviceSize free_sum = 0;
     for (const auto& [o, l] : b->free) free_sum += l;
@@ -175,7 +312,8 @@ void free_block(Heap& h, Block* b) {
                  static_cast<unsigned long long>(b->size), static_cast<unsigned long long>(free_sum), b->free.size());
     }
     g_st.free_bytes -= std::min<uint64_t>(g_st.free_bytes, free_sum);
-    g_vk->free_block(b->mem, b->size, b->mapped != nullptr);
+    if (b->zero_buf != VK_NULL_HANDLE) vkDestroyBuffer(g_vk->device(), b->zero_buf, nullptr);
+    g_vk->free_block(b->mem, b->size, b->mapped != nullptr, b->base);
     if (g_st.blocks) --g_st.blocks;
     g_st.block_bytes -= std::min<uint64_t>(g_st.block_bytes, b->size);
     if (b->overflow) g_st.overflow_bytes -= std::min<uint64_t>(g_st.overflow_bytes, b->size);
@@ -199,16 +337,32 @@ void unplace_locked(Placed& p) {
     Block& b = *p.block;
     if (p.heap->res) --p.heap->res;
     if (!p.returned) {
+        // An image range goes back dirty (a cancelled placement consumed dirty marks; a stale handle's range
+        // held the dead resource's data): its next owner registers the pending zero. Buffers never consumed
+        // dirty marks, so theirs stay as they were.
+        if (!p.is_buffer) dirty_mark(b, p.off, p.size);
         give_range(b, p.off, p.size);
         g_st.held_bytes -= std::min<uint64_t>(g_st.held_bytes, p.size);
         p.heap->held -= std::min<VkDeviceSize>(p.heap->held, p.size);
     } else {
-        auto& al = b.alias_live;
-        for (size_t i = 0; i < al.size(); ++i) {
-            if (al[i].begin == p.off && al[i].end == p.off + p.size) {
-                al[i] = al.back();
-                al.pop_back();
-                break;
+        // Made aliasable and still alive: the range is either already back (drained: in alias_live, its held
+        // bytes went at the drain, and it was dirty-marked there) or still queued. A queued range comes back
+        // now — the release ticket proved the GPU is done — and its held bytes go now; a drained one just
+        // leaves alias_live.
+        Placed queued;
+        if (take_retire_entry_locked(p.block, p.off, queued)) {
+            if (!p.is_buffer) dirty_mark(b, p.off, p.size);
+            give_range(b, p.off, p.size);
+            g_st.held_bytes -= std::min<uint64_t>(g_st.held_bytes, p.size);
+            p.heap->held -= std::min<VkDeviceSize>(p.heap->held, p.size);
+        } else {
+            auto& al = b.alias_live;
+            for (size_t i = 0; i < al.size(); ++i) {
+                if (al[i].begin == p.off && al[i].end == p.off + p.size) {
+                    al[i] = al.back();
+                    al.pop_back();
+                    break;
+                }
             }
         }
     }
@@ -219,10 +373,117 @@ void unplace_locked(Placed& p) {
     p.heap.reset();
 }
 
+// Applies one retirement-queue entry whose ticket is ready (caller holds g_mtx): the range returns to the free
+// list. A freed image range goes back dirty (its next owner registers the pending zero). A makeAliasable range
+// goes back dirty too when the resource is an image, joins alias_live (placements over it are logged as before),
+// and its held bytes go now (the resource still lives, but the memory is reusable). A freed range whose
+// makeAliasable entry already drained is already back (in alias_live): it just leaves alias_live, and its held
+// bytes are not subtracted twice.
+void retire_apply_locked(RetireEntry& e) {
+    Block& b = *e.placed.block;
+    Placed& p = e.placed;
+    if (!p.is_buffer) dirty_mark(b, p.off, p.size);
+    if (!e.alias) {
+        // A queued makeAliasable entry for this range is moot now: the resource is gone, this entry returns it.
+        Placed moot;
+        take_retire_entry_locked(p.block, p.off, moot);
+        bool in_alias_live = false;
+        auto& al = b.alias_live;
+        for (size_t i = 0; i < al.size(); ++i) {
+            if (al[i].begin == p.off && al[i].end == p.off + p.size) {
+                al[i] = al.back();
+                al.pop_back();
+                in_alias_live = true;
+                break;
+            }
+        }
+        if (p.heap->res) --p.heap->res;
+        if (!in_alias_live) {
+            give_range(b, p.off, p.size);
+            g_st.held_bytes -= std::min<uint64_t>(g_st.held_bytes, p.size);
+            p.heap->held -= std::min<VkDeviceSize>(p.heap->held, p.size);
+        }
+        if (g_st.live) --g_st.live;
+        if (b.bound) --b.bound;
+        drop_block_if_idle(*p.heap, p.block);
+    } else {
+        give_range(b, p.off, p.size);
+        b.alias_live.push_back(AliasRange{p.off, p.off + p.size, p.desc});
+        g_st.held_bytes -= std::min<uint64_t>(g_st.held_bytes, p.size);
+        p.heap->held -= std::min<VkDeviceSize>(p.heap->held, p.size);
+        drop_block_if_idle(*p.heap, p.block);
+    }
+    ++g_st.retire_drained;
+}
+
+// Sweeps the retirement queue (caller holds g_mtx): entries whose ticket the GPU passed are applied. Called by
+// place() (before taking a range), give_back() and make_aliasable(), so a queued range becomes reusable on the
+// next resource creation or release after its ticket is ready — and a freed range, whose ticket reap already
+// proved, is applied in the same call that enqueued it. An alias entry is dropped, not applied, when its resource
+// no longer holds that exact range (destroyed meanwhile: the freed entry already returned it; the handle reused
+// for a different range: unplace_locked already returned it).
+void drain_retired_locked() {
+    for (size_t i = 0; i < g_retire.size();) {
+        RetireEntry& e = g_retire[i];
+        if (e.alias) {
+            auto it = e.handle != 0 ? g_placed.find(e.handle) : g_placed.end();
+            if (it == g_placed.end() || it->second.block != e.placed.block || it->second.off != e.placed.off) {
+                retire_erase_locked(i);
+                continue;
+            }
+        }
+        if (!retire_ticket_ready(e.ticket)) {
+            ++i;
+            continue;
+        }
+        RetireEntry done = std::move(e);
+        retire_erase_locked(i);
+        retire_apply_locked(done);
+    }
+}
+
+// Enqueues a freed range with its release's ticket (caller holds g_mtx). The ticket is already proven by reap,
+// so the caller drains right after and the range is applied at once; if the ticket somehow is not ready yet, the
+// range simply waits in the queue instead of being reused early.
+void retire_enqueue_locked(Placed p, RetireTicket ticket) {
+    RetireEntry e;
+    e.placed = std::move(p);
+    e.ticket = ticket;
+    e.alias = false;
+    g_retire.push_back(std::move(e));
+}
+
+// A VkBuffer over the whole block (TRANSFER_DST), for zeroing ranges in the init batch: the deferred creation
+// fill of a texture placed over a dirty range (pending_zero), recorded by record_pending_zero_fills_locked. Like
+// texmem::make_block: without it the block cannot safely reuse ranges.
+bool make_zero_buffer(Block& b) {
+    VkDevice dev = g_vk->device();
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = b.size;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkMemoryRequirements req{};
+    bool ok = vkCreateBuffer(dev, &bci, nullptr, &b.zero_buf) == VK_SUCCESS;
+    if (ok) {
+        vkGetBufferMemoryRequirements(dev, b.zero_buf, &req);
+        ok = (req.memoryTypeBits & (1u << std::min<uint32_t>(b.type, 31))) && req.size <= b.size &&
+             vkBindBufferMemory(dev, b.zero_buf, b.mem, b.base) == VK_SUCCESS;  // slab-backed: the block starts at base
+    }
+    if (!ok) {
+        if (b.zero_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, b.zero_buf, nullptr);
+        b.zero_buf = VK_NULL_HANDLE;
+        return false;
+    }
+    return true;
+}
+
 // MemoryPlacer::place (ctx = the MTLHeap).
 bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     std::lock_guard lk(g_mtx);
     t_over_alias = false;
+    t_needs_zero = false;  // a stale pending zero must never leak into this creation
+    t_zero_whole = VK_NULL_HANDLE;
+    t_zero_off = t_zero_size = 0;
     auto hit = g_heaps.find(ctx);
     if (hit == g_heaps.end()) {
         ++g_st.fb_heap;  // not an automatic heap, or placement is off
@@ -232,34 +493,58 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
         ++g_st.fb_dedicated;
         return false;
     }
+    if ((g_no_zero_types.load(std::memory_order_relaxed) >> std::min<uint32_t>(r.mem_type, 31)) & 1u) {
+        ++g_st.fb_zero_buf;  // no zeroing buffer on this memory type: its ranges cannot be reused safely
+        return false;
+    }
     if (r.prefers_dedicated) ++g_st.prefers_dedicated;
     const std::shared_ptr<Heap> hp = hit->second;
     Heap& h = *hp;
+    drain_retired_locked();  // ranges whose ticket the GPU passed become reusable by this placement
     const VkDeviceSize gran = g_vk->buffer_image_granularity();
     const VkDeviceSize align = std::max<VkDeviceSize>(std::max<VkDeviceSize>(1, r.req.alignment), gran);
     const VkDeviceSize size = round_up(std::max<VkDeviceSize>(1, r.req.size), gran);
     Block* blk = nullptr;
     VkDeviceSize off = 0;
     for (auto& b : h.blocks) {
-        if (b->type == r.mem_type && take_range(*b, size, align, off)) {
+        // A slab-backed block's base is kHeapSlabAlign aligned: it only serves alignments up to that (a larger
+        // alignment takes a block of its own, whose base is 0). Direct blocks serve any alignment.
+        if (b->type == r.mem_type && (!b->slab_backed || align <= vk::VkContext::kHeapSlabAlign) &&
+            take_range(*b, size, align, off)) {
             blk = b.get();
             break;
         }
     }
     if (!blk) {
         // The rest of the declared size in chunks; a resource larger than that gets a block of its own size.
+        // The block usually comes from a heap slab (no vkAllocateMemory on this thread); a block the slabs
+        // cannot serve falls back to its own allocation, as before.
         const VkDeviceSize remain = h.declared > h.block_bytes ? h.declared - h.block_bytes : 0;
         const VkDeviceSize bsize = std::max(std::min(h.chunk, remain), round_up(size, kPage));
         auto nb = std::make_unique<Block>();
-        if (!g_vk->allocate_block(bsize, r.mem_type, nb->mem)) {
+        if (!g_vk->allocate_block(bsize, r.mem_type, nb->mem, nb->base, nb->slab_backed, align)) {
             ++g_st.fb_alloc;
             return false;
         }
         nb->type = r.mem_type;
         nb->size = bsize;
         nb->overflow = h.block_bytes + bsize > h.declared;
+        if (!make_zero_buffer(*nb)) {  // no zeroing buffer: the block cannot safely reuse ranges
+            g_vk->free_block(nb->mem, bsize, false, nb->base);
+            g_no_zero_types.fetch_or(1u << std::min<uint32_t>(r.mem_type, 31), std::memory_order_relaxed);
+            ++g_st.fb_zero_buf;
+            CYP_LOGW(kTag, "Heap memory: no zeroing buffer on memory type %u for a %llu B block: heap resources of "
+                     "that type keep their own allocation", r.mem_type,
+                     static_cast<unsigned long long>(bsize));
+            return false;
+        }
         if (nb->overflow) ++(h.held + size > h.declared ? h.over_full : h.over_frag);
         nb->free[0] = bsize;
+        if (nb->slab_backed) {
+            // Slab memory may hold a destroyed resource's data (fresh device memory is zero; a reused slab is
+            // not): the whole block starts dirty, and the first image placed in it registers its pending zero.
+            dirty_mark(*nb, 0, bsize);
+        }
         h.block_bytes += bsize;
         ++g_st.blocks;
         g_st.block_bytes += bsize;
@@ -270,13 +555,26 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
         take_range(*blk, size, align, off);  // offset 0 of an empty block: always fits
     }
     if (r.need_map && !blk->mapped) {
-        blk->mapped = g_vk->map_block(blk->mem, blk->size);
+        blk->mapped = g_vk->map_block(blk->mem, blk->size, blk->base);
         if (!blk->mapped) {
             give_range(*blk, off, size);
             ++g_st.fb_map;
             drop_block_if_idle(h, blk);
             return false;
         }
+    }
+    // A new image over a dirty range starts dirty: its zero is deferred to creation (the stash below), where
+    // new_mtl_texture registers it with PendingTexZero — filled only if replaceRegion copies do not cover the
+    // whole texture first. A buffer leaves the dirty marks in place: it may or may not zero itself at creation
+    // (new_mtl_buffer), so the marks stay as the conservative state for the next image.
+    if (!r.is_buffer && blk->zero_buf != VK_NULL_HANDLE && dirty_overlaps(*blk, off, size)) {
+        dirty_consume(*blk, off, size);
+        t_needs_zero = true;
+        t_zero_whole = blk->zero_buf;
+        t_zero_off = off;
+        t_zero_size = size;
+        ++g_st.dirty_claimed;
+        g_st.dirty_claimed_bytes += size;
     }
     ++blk->bound;
     bool over_alias = false;
@@ -308,7 +606,7 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
         }
         unplace_locked(it->second);
     }
-    it->second = Placed{hp, blk, off, size, false};
+    it->second = Placed{hp, blk, off, size, false, r.is_buffer};
     ++h.res;
     h.held += size;
     h.peak_held = std::max(h.peak_held, h.held);
@@ -318,7 +616,7 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
     g_st.placed_bytes += size;
     g_any.store(true, std::memory_order_relaxed);
     out.memory = blk->mem;
-    out.offset = off;
+    out.offset = blk->base + off;  // slab-backed: the block starts at base in its VkDeviceMemory
     out.mapped = blk->mapped ? static_cast<uint8_t*>(blk->mapped) + off : nullptr;
     return true;
 }
@@ -326,11 +624,14 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
 // MemoryPlacer::cancel: the object could not be completed after place().
 void cancel(void*, uint64_t handle) {
     std::lock_guard lk(g_mtx);
+    t_needs_zero = false;  // this placement's pending zero never reaches a texture
+    t_zero_whole = VK_NULL_HANDLE;
+    t_zero_off = t_zero_size = 0;
     auto it = g_placed.find(handle);
     if (it == g_placed.end()) return;
     Placed p = std::move(it->second);
     g_placed.erase(it);
-    unplace_locked(p);
+    unplace_locked(p);  // an image range goes back dirty (unplace_locked); the GPU never saw it
 }
 
 // Before a released buffer / image is destroyed: its placement leaves the table (the handle value may be reused by
@@ -345,11 +646,29 @@ Placed take(uint64_t handle) {
     return p;
 }
 
-// After it was destroyed: its range (unless makeAliasable gave it back already) and its hold on the block.
-void give_back(Placed& p) {
+// After it was destroyed (its GPU work is done: the RetireTicket passed): the range goes onto the retirement
+// queue with that ticket and is applied by the drain in the same call — an image range goes back dirty instead of
+// being filled here, so the next texture placed over it is zeroed at creation only if replaceRegion copies do
+// not cover it first (pending_zero; the 0.1.177/0.1.178 garbage was reused memory that was not zeroed, and a
+// dirty mark is what still prevents it). The fill used to be recorded in the init batch here: 4,598 ranges,
+// 2,407 MiB in the last window of log 221842, most of them for textures the game then fully overwrote. The
+// recording lock is gone with the fill (g_init_mtx is no longer taken here), so no placement can take the range
+// before the drain marks it — the mark and the return to the free list happen in the same g_mtx section, and the
+// pending zero is registered at the next texture's creation, before its init-batch transition. Buffers are NOT
+// marked dirty here either (as before): a new buffer is zeroed at creation in new_mtl_buffer, and the game may
+// CPU-write a mapped buffer between this range being freed and the next use — zeroing it here would clobber the
+// game's data. `proven` is the release's RetireTicket (reap only calls this for ready releases).
+void give_back(Placed& p, RetireTicket proven) {
     if (!p.block) return;
     std::lock_guard lk(g_mtx);
-    unplace_locked(p);
+    if (!p.is_buffer) {
+        ++g_st.dirty_marked;
+        g_st.dirty_marked_bytes += p.size;
+    }
+    retire_enqueue_locked(std::move(p), proven);
+    drain_retired_locked();
+    p.block = nullptr;
+    p.heap.reset();
 }
 
 // After a heap resource was created: what it is (the aliasing log). Logs a placement over live aliasable resources.
@@ -389,13 +708,33 @@ bool make_aliasable(uint64_t handle) {
         }
     }
     if (!g_alias.load(std::memory_order_relaxed)) return false;
+    if (g_retire.size() >= kRetireMax) {
+        // The GPU has not completed anything for a long time (or the queue is full of makeAliasable ranges):
+        // keep the memory, the safe fallback, instead of handing the range out while the GPU may still use it.
+        // (Freed ranges bypass the cap: their tickets are already proven, so they never pile up here.)
+        ++g_st.retire_dropped;
+        static uint32_t s_full_logged = 0;
+        if (s_full_logged++ < 8) {
+            CYP_LOGW(kTag, "Heap makeAliasable: retirement queue full (%zu ranges); the range is kept, not given back",
+                     g_retire.size());
+        }
+        return false;
+    }
     p.returned = true;
-    give_range(*p.block, p.off, p.size);
-    p.block->alias_live.push_back(AliasRange{p.off, p.off + p.size, p.desc});
-    g_st.held_bytes -= std::min<uint64_t>(g_st.held_bytes, p.size);
-    p.heap->held -= std::min<VkDeviceSize>(p.heap->held, p.size);
+    // The range does NOT go back yet: GPU work submitted before this call may still read it (the game orders its
+    // own aliased work, but the runtime must not place a new resource over memory the GPU has not finished with).
+    // It is enqueued with a fresh ticket and returns to the free list when the drain sees the GPU pass it — the
+    // held bytes and alias_live move at the drain, not here. No VK_IMAGE_CREATE_ALIAS_BIT is set on the image:
+    // the queue is what makes reuse safe, not the flag (0.1.177/0.1.178).
+    RetireEntry e;
+    e.placed = p;  // a copy: the resource stays live in g_placed (returned=true)
+    e.ticket = make_retire_ticket();
+    e.alias = true;
+    e.handle = handle;
+    g_retire.push_back(std::move(e));
     ++g_st.alias_ranges;
     g_st.alias_bytes += p.size;
+    drain_retired_locked();  // older entries may be ready (this one is not: its ticket is fresh)
     return true;
 }
 
@@ -513,20 +852,26 @@ void log_per_heap() {
 // "Heap memory" line, every ~10 s next to "Heaps (M4)".
 void log_stats(double secs) {
     Stats s;
+    size_t retire_pending = 0;
     {
         std::lock_guard lk(g_mtx);
         s = g_st;
+        retire_pending = g_retire.size();
     }
     if (s.placed == 0 && s.fb_heap == 0 && s.blocks == 0) return;
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     const std::string errors = s.errors ? " | ERRORS " + std::to_string(s.errors) + " (see the first ones above)" : "";
+    const vk::VkContext::HeapSlabStats slabs = g_vk ? g_vk->heap_slab_stats() : vk::VkContext::HeapSlabStats{};
     CYP_LOGI(kTag,
              "Heap memory %.1fs: placement %s, %llu automatic heaps | %llu blocks %.1f MiB (%.1f MiB beyond the heaps' "
              "declared sizes), free inside them %.1f MiB | placed resources alive %llu holding %.1f MiB | run: %llu "
              "placed (%.1f MiB), makeAliasable gave back %llu ranges (%.1f MiB), %llu placed over a still-alive "
-             "aliasable resource (%.1f MiB), %llu blocks freed | own allocation instead: %llu not from an automatic "
-             "heap or placement off, %llu dedicated required, %llu block allocation failed, %llu map failed (driver "
-             "prefers dedicated %llu x)%s",
+             "aliasable resource (%.1f MiB), %llu blocks freed, %llu ranges zeroed before reuse (%.1f MiB), dirty "
+             "ranges marked %llu (%.1f MiB), claimed by a new texture %llu (%.1f MiB) | retire queue %zu ranges "
+             "waiting, %llu drained, %llu refused (queue full) | slabs %llu (%.1f MiB, free %.1f MiB), carved %llu "
+             "(%.1f MiB), direct %llu (%.1f MiB), drained %llu | own allocation instead: %llu not from an automatic "
+             "heap or placement off, %llu dedicated required, %llu block allocation failed, %llu map failed, %llu no "
+             "zeroing buffer (driver prefers dedicated %llu x)%s",
              secs,
              !g_on.load(std::memory_order_relaxed) ? "off"
              : g_alias.load(std::memory_order_relaxed) ? "on, aliasing on" : "on, aliasing off",
@@ -535,9 +880,17 @@ void log_stats(double secs) {
              static_cast<unsigned long long>(s.live), mib(s.held_bytes), static_cast<unsigned long long>(s.placed),
              mib(s.placed_bytes), static_cast<unsigned long long>(s.alias_ranges), mib(s.alias_bytes),
              static_cast<unsigned long long>(s.over_alias), mib(s.over_alias_bytes),
-             static_cast<unsigned long long>(s.blocks_freed), static_cast<unsigned long long>(s.fb_heap),
+             static_cast<unsigned long long>(s.blocks_freed), static_cast<unsigned long long>(s.zeroed),
+             mib(s.zeroed_bytes), static_cast<unsigned long long>(s.dirty_marked), mib(s.dirty_marked_bytes),
+             static_cast<unsigned long long>(s.dirty_claimed), mib(s.dirty_claimed_bytes), retire_pending,
+             static_cast<unsigned long long>(s.retire_drained), static_cast<unsigned long long>(s.retire_dropped),
+             static_cast<unsigned long long>(slabs.slabs), mib(slabs.slab_bytes), mib(slabs.free_bytes),
+             static_cast<unsigned long long>(slabs.carved), mib(slabs.carved_bytes),
+             static_cast<unsigned long long>(slabs.direct), mib(slabs.direct_bytes),
+             static_cast<unsigned long long>(slabs.drained), static_cast<unsigned long long>(s.fb_heap),
              static_cast<unsigned long long>(s.fb_dedicated), static_cast<unsigned long long>(s.fb_alloc),
-             static_cast<unsigned long long>(s.fb_map), static_cast<unsigned long long>(s.prefers_dedicated),
+             static_cast<unsigned long long>(s.fb_map), static_cast<unsigned long long>(s.fb_zero_buf),
+             static_cast<unsigned long long>(s.prefers_dedicated),
              errors.c_str());
     log_per_heap();
 }
@@ -572,6 +925,8 @@ VkDeviceSize round_up(VkDeviceSize v, VkDeviceSize a) { return a > 1 ? (v + a - 
 
 struct Block {
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkDeviceSize base = 0;       // offset of this block in its VkDeviceMemory (0: its own allocation)
+    bool slab_backed = false;    // from a 64 MiB heap slab (vk_context): its memory may hold stale data
     VkBuffer zero_buf = VK_NULL_HANDLE;  // whole block, TRANSFER_DST: vkCmdFillBuffer of freed ranges
     uint32_t type = 0;
     uint32_t bound = 0;           // textures placed in it
@@ -651,7 +1006,7 @@ bool place_locked(const vk::MemoryPlaceRequest& r, VkDeviceSize size, VkDeviceSi
         g_st.placed_bytes += size;
         g_any.store(true, std::memory_order_relaxed);
         out.memory = b->mem;
-        out.offset = off;
+        out.offset = b->base + off;  // slab-backed: the block starts at base in its VkDeviceMemory
         out.mapped = nullptr;
         return true;
     }
@@ -659,10 +1014,13 @@ bool place_locked(const vk::MemoryPlaceRequest& r, VkDeviceSize size, VkDeviceSi
 }
 
 // A new block of memory type `type` with its zeroing buffer (outside g_mtx: the allocation can take tens of ms).
+// A slab-backed block starts life holding a destroyed resource's data, not zeros (fresh device memory is zero;
+// a reused slab is not), so the whole block is filled in the init batch before any texture is placed in it —
+// the fill is recorded here, ahead of the textures' create ops, and runs before any of them can be read.
 std::unique_ptr<Block> make_block(uint32_t type) {
     auto b = std::make_unique<Block>();
     b->type = type;
-    if (!g_vk->allocate_block(kBlock, type, b->mem)) return nullptr;
+    if (!g_vk->allocate_block(kBlock, type, b->mem, b->base, b->slab_backed, vk::VkContext::kHeapSlabAlign)) return nullptr;
     VkDevice dev = g_vk->device();
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = kBlock;
@@ -673,15 +1031,27 @@ std::unique_ptr<Block> make_block(uint32_t type) {
     if (ok) {
         vkGetBufferMemoryRequirements(dev, b->zero_buf, &req);
         ok = (req.memoryTypeBits & (1u << type)) && req.size <= kBlock &&
-             vkBindBufferMemory(dev, b->zero_buf, b->mem, 0) == VK_SUCCESS;
+             vkBindBufferMemory(dev, b->zero_buf, b->mem, b->base) == VK_SUCCESS;
     }
     if (!ok) {
         CYP_LOGW(kTag, "Texture memory: no zeroing buffer on memory type %u (bits 0x%x, size %llu): textures of that "
                  "type keep their own allocation", type, req.memoryTypeBits, static_cast<unsigned long long>(req.size));
         g_no_zero_types.fetch_or(1u << std::min<uint32_t>(type, 31), std::memory_order_relaxed);
         if (b->zero_buf != VK_NULL_HANDLE) vkDestroyBuffer(dev, b->zero_buf, nullptr);
-        g_vk->free_block(b->mem, kBlock, false);
+        g_vk->free_block(b->mem, kBlock, false, b->base);
         return nullptr;
+    }
+    if (b->slab_backed) {
+        // No init batch (Vulkan refused one, logged by init_begin_locked): the block cannot safely be used —
+        // its ranges would start on stale data. Give the slice back; the texture keeps its own allocation.
+        std::lock_guard init_lock(g_init_mtx);
+        VkCommandBuffer ic = init_cmd_locked();
+        if (ic == VK_NULL_HANDLE) {
+            vkDestroyBuffer(dev, b->zero_buf, nullptr);
+            g_vk->free_block(b->mem, kBlock, false, b->base);
+            return nullptr;
+        }
+        vkCmdFillBuffer(ic, b->zero_buf, 0, kBlock, 0);
     }
     b->free[0] = kBlock;
     return b;
@@ -692,6 +1062,9 @@ bool place(void*, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out) {
     if (r.is_buffer || r.mem_type >= 32) return false;
     const VkDeviceSize size = round_up(std::max<VkDeviceSize>(4, r.req.size), 4);
     const VkDeviceSize align = std::max<VkDeviceSize>(4, r.req.alignment);
+    // A slab-backed block's base is kHeapSlabAlign aligned: a texture asking for more keeps its own allocation
+    // (its bind offset could not be satisfied inside such a block).
+    if (align > vk::VkContext::kHeapSlabAlign) return false;
     if (r.requires_dedicated || size > kMaxSize || (g_no_zero_types.load(std::memory_order_relaxed) >> r.mem_type) & 1u) {
         std::lock_guard lk(g_mtx);
         ++(r.requires_dedicated ? g_st.fb_dedicated : size > kMaxSize ? g_st.fb_size : g_st.fb_zero_buf);
@@ -783,7 +1156,7 @@ void free_idle_blocks() {
     }
     for (auto& b : gone) {
         vkDestroyBuffer(g_vk->device(), b->zero_buf, nullptr);
-        g_vk->free_block(b->mem, kBlock, false);
+        g_vk->free_block(b->mem, kBlock, false, b->base);
     }
 }
 

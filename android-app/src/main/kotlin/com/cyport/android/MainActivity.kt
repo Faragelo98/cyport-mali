@@ -46,6 +46,7 @@ class MainActivity : Activity() {
         private const val REQ_MANAGE_STORAGE = 1001
         private const val REQ_PICK_TREE = 1002
         private const val REQ_EXPORT_LOG = 1003
+        private const val REQ_PICK_DRIVER = 1004
         private const val REQ_PICK_LSFG = 1005
         // "_v2": the tab order changed in 0.1.98 (an old index would open another page).
         private const val KEY_UI_TAB = "ui_tab_v2"
@@ -89,7 +90,7 @@ class MainActivity : Activity() {
     private var debugLog = false
     private var shaderDebug = false
     private var gpuBreadcrumbs = false
-    private var perfDiag = true
+    private var perfDiag = false
     private var psoWarmup = true
     private var abFlags = 0  // CyPortJni.AB_*: old code paths for A/B runs (debug mode only)
     /** Memory the game is told the machine has, MiB; 0 = the device's real RAM. */
@@ -107,6 +108,10 @@ class MainActivity : Activity() {
     private lateinit var playStatusBox: LinearLayout
     private lateinit var resolutionBtn: Button
     private lateinit var lsfgStatusText: TextView
+    // Custom Vulkan driver (DriverStore id, "" = system driver); the driver list UI lives
+    // on the GRAPHICS page ("GPU & Driver" panel).
+    private var driverId = ""
+    private lateinit var driversBox: LinearLayout
     private lateinit var debugBody: LinearLayout
     private lateinit var permStatusText: TextView
     private lateinit var permButton: Button
@@ -179,6 +184,7 @@ class MainActivity : Activity() {
         checkGameFiles(force = true)
         refreshStatus()
         refreshLsfg()
+        refreshDrivers()
         loadLatestOrSelectedLog(forceLatest = true)
     }
 
@@ -207,6 +213,7 @@ class MainActivity : Activity() {
             if (count > LiveSettings.CPU_COUNT) f and CyPortJni.EXP_CPU_COUNT_MASK.inv() else f
         }
         gameRamMb = p.getInt(LogStorage.KEY_GAME_RAM_MB, 0).let { if (it in GAME_RAM_OPTIONS_MB) it else 0 }
+        driverId = p.getString(LogStorage.KEY_VK_DRIVER, "") ?: ""
         // First start of a build with the debug switch: an installation that already has saved settings keeps
         // behaving exactly as before (its diagnostics, flags and run limit stay applied); a fresh one starts clean.
         debugMode = if (p.contains(LogStorage.KEY_DEBUG_MODE)) p.getBoolean(LogStorage.KEY_DEBUG_MODE, false)
@@ -240,6 +247,7 @@ class MainActivity : Activity() {
             .putBoolean(LogStorage.KEY_PSO_WARMUP, psoWarmup)
             .putInt(LogStorage.KEY_AB_FLAGS, abFlags)
             .putInt(LogStorage.KEY_GAME_RAM_MB, gameRamMb)
+            .putString(LogStorage.KEY_VK_DRIVER, driverId)
             .apply()
         live.save(this)
     }
@@ -484,14 +492,21 @@ class MainActivity : Activity() {
 
         val drv = ui.panel(Cyber.CYAN)
         drv.addView(ui.header("01", tr("GPU & Driver", "GPU и драйвер"), "MALI-G925"))
-        drv.addView(ui.stat("GPU", tr("Arm Mali-G925 (System Vulkan Driver)", "Arm Mali-G925 (системный драйвер Vulkan)"), Cyber.CYAN))
+        driversBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        drv.addView(driversBox)
+        drv.addView(ui.primary(tr("+ Install from .zip", "+ Установить из .zip"), Cyber.CYAN) { pickDriverZip() }, ui.full(View(this), 12))
         drv.addView(ui.body(
-            tr("cyport-mali targets Arm Mali GPUs natively via the system Vulkan 1.3 driver (16-lane subgroups, " +
-                "push-descriptor UBOs, and per-family GPU BCn decoding).",
-                "cyport-mali работает напрямую на Arm Mali через системный драйвер Vulkan 1.3."),
+            tr("adrenotools packages (.zip with meta.json): Mesa PanVK for Mali. If the driver fails to load, " +
+                "the game starts on the system driver and the log says why. PanVK is experimental and has no " +
+                "AFBC and no BC texture support (the game decodes BC itself): if it crashes or looks wrong, " +
+                "pick the System driver again.",
+                "Пакеты adrenotools (.zip с meta.json): Mesa PanVK для Mali. Если драйвер не загрузится, игра " +
+                "запустится на системном — причина будет в логе. PanVK экспериментальный, без AFBC и без поддержки " +
+                "BC-текстур (игра декодирует BC сама): если крашится или картинка не та, верните «Системный драйвер»."),
             Cyber.DIM, 11f,
         ))
         col.addView(drv, ui.panelLp())
+        refreshDrivers()
 
         col.addView(buildFrameGenPanel(), ui.panelLp())
 
@@ -765,6 +780,157 @@ class MainActivity : Activity() {
                 }
                 refreshLsfg()
                 refreshStatus()
+            }
+        }.start()
+    }
+
+    // ---- drivers ----
+
+    private fun refreshDrivers() {
+        if (!::driversBox.isInitialized) return
+        val drivers = DriverStore.list(this)
+        if (driverId.isNotEmpty() && drivers.none { it.id == driverId }) {
+            driverId = DriverStore.SYSTEM_ID
+            savePrefs()
+        }
+        driversBox.removeAllViews()
+        driversBox.addView(driverRow(null))
+        drivers.forEach { driversBox.addView(driverRow(it)) }
+        refreshStatus()
+    }
+
+    private fun driverRow(d: DriverStore.Driver?): View {
+        val id = d?.id ?: DriverStore.SYSTEM_ID
+        val on = id == driverId
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = CutCornerDrawable(
+                if (on) 0x1AFCEE0A else 0x00000000,
+                if (on) Cyber.YELLOW else Cyber.LINE,
+                dp(1).toFloat(), dp(10).toFloat(),
+            )
+            setPadding(dp(12), dp(10), dp(8), dp(10))
+            setOnClickListener { chooseDriver(d) }
+        }
+        row.addView(TextView(this).apply {
+            text = if (on) "◉" else "○"
+            setTextColor(if (on) Cyber.YELLOW else Cyber.DIM)
+            textSize = 18f
+            setPadding(0, 0, dp(10), 0)
+        })
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = d?.name ?: tr("System driver", "Системный драйвер")
+            setTextColor(if (on) Cyber.YELLOW else Cyber.TEXT)
+            textSize = 14f
+            typeface = Cyber.SANS_MED
+        })
+        val meta = if (d == null) {
+            "VENDOR HAL · /vendor/lib64/hw"
+        } else {
+            listOf(d.vendor, d.driverVersion, "${d.sizeBytes / (1024 * 1024)} MiB", d.libraryName)
+                .filter { it.isNotBlank() }.joinToString(" · ")
+        }
+        texts.addView(TextView(this).apply {
+            text = meta.uppercase()
+            setTextColor(Cyber.MUTED)
+            textSize = 9.5f
+            typeface = Cyber.MONO
+            setPadding(0, dp(2), 0, 0)
+        })
+        if (d != null && d.description.isNotBlank() && d.description != d.name) {
+            texts.addView(TextView(this).apply {
+                text = d.description
+                setTextColor(Cyber.DIM)
+                textSize = 11f
+                maxLines = 2
+                setPadding(0, dp(3), 0, 0)
+            })
+        }
+        if (d != null && d.minApi > Build.VERSION.SDK_INT) {
+            texts.addView(TextView(this).apply {
+                text = tr("NEEDS ANDROID API ${d.minApi}+", "ТРЕБУЕТ ANDROID API ${d.minApi}+")
+                setTextColor(Cyber.RED)
+                textSize = 9.5f
+                typeface = Cyber.MONO_BOLD
+            })
+        }
+        row.addView(texts, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        if (d != null) {
+            row.addView(TextView(this).apply {
+                text = "✕"
+                setTextColor(Cyber.RED)
+                textSize = 16f
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(6), dp(6), dp(6))
+                setOnClickListener { confirmDeleteDriver(d) }
+            })
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            addView(row)
+        }
+    }
+
+    private fun chooseDriver(d: DriverStore.Driver?) {
+        driverId = d?.id ?: DriverStore.SYSTEM_ID
+        savePrefs()
+        refreshDrivers()
+        if (d != null && d.minApi > Build.VERSION.SDK_INT) {
+            Toast.makeText(this, tr("The driver needs API ${d.minApi}+, this device has ${Build.VERSION.SDK_INT}",
+                "Драйвер рассчитан на API ${d.minApi}+, у вас ${Build.VERSION.SDK_INT}"), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun confirmDeleteDriver(d: DriverStore.Driver) {
+        AlertDialog.Builder(this)
+            .setTitle(tr("Delete the driver?", "Удалить драйвер?"))
+            .setMessage(tr("${d.name}\n${d.dir.absolutePath}\n\nThe driver's files will be deleted from the app's storage.",
+                "${d.name}\n${d.dir.absolutePath}\n\nФайлы драйвера будут удалены из памяти приложения."))
+            .setPositiveButton(tr("Delete", "Удалить")) { _, _ ->
+                if (!DriverStore.delete(this, d.id)) Toast.makeText(this, tr("Could not delete", "Не удалось удалить"), Toast.LENGTH_SHORT).show()
+                if (driverId == d.id) driverId = DriverStore.SYSTEM_ID
+                savePrefs()
+                refreshDrivers()
+            }
+            .setNegativeButton(tr("Cancel", "Отмена"), null)
+            .show()
+    }
+
+    private fun pickDriverZip() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+        }
+        startActivityForResult(intent, REQ_PICK_DRIVER)
+    }
+
+    private fun installDriver(uri: Uri) {
+        val name = displayName(uri)
+        val progress = AlertDialog.Builder(this)
+            .setTitle(tr("Installing the driver", "Установка драйвера"))
+            .setMessage(tr("Unpacking $name…", "Распаковка $name…"))
+            .setCancelable(false)
+            .show()
+        Thread {
+            val result = runCatching { DriverStore.install(this, uri, name) }
+            runOnUiThread {
+                progress.dismiss()
+                result.onSuccess { d ->
+                    driverId = d.id
+                    savePrefs()
+                    refreshDrivers()
+                    Toast.makeText(this, tr("Installed and selected: ${d.name}", "Установлен и выбран: ${d.name}"), Toast.LENGTH_LONG).show()
+                }.onFailure { e ->
+                    AlertDialog.Builder(this)
+                        .setTitle(tr("Could not install", "Не удалось установить"))
+                        .setMessage("$name\n\n${e.message ?: e.javaClass.simpleName}")
+                        .setPositiveButton("OK", null)
+                        .show()
+                }
             }
         }.start()
     }
@@ -1251,7 +1417,13 @@ class MainActivity : Activity() {
             playStatusBox.addView(filesStat)
         }
         playStatusBox.addView(ui.stat(tr("Render", "Рендер"), resolutionLabel(), Cyber.TEXT))
-        playStatusBox.addView(ui.stat("GPU", "Mali-G925 (System)", Cyber.CYAN))
+        playStatusBox.addView(ui.stat("GPU", "Mali-G925", Cyber.CYAN))
+        val driver = DriverStore.find(this, driverId)
+        playStatusBox.addView(ui.stat(
+            tr("Driver", "Драйвер"),
+            driver?.name ?: tr("System", "Системный"),
+            if (driver != null) Cyber.CYAN else Cyber.TEXT,
+        ))
         if (live.frameGen != 0) {
             // LSFG needs the player's Lossless.dll.
             val ok = lsfgDll().exists()
@@ -1408,6 +1580,7 @@ class MainActivity : Activity() {
         prefs().edit().putString(LogStorage.KEY_LAST_LOG, logFile.absolutePath).apply()
         selectedLogFile = logFile
 
+        val driver = DriverStore.find(this, driverId)
         val intent = Intent(this, GameActivity::class.java).apply {
             putExtra(GameActivity.EXTRA_GAME_ROOT, gameRoot)
             putExtra(GameActivity.EXTRA_DATA_DIR, dataDir.absolutePath)
@@ -1420,10 +1593,12 @@ class MainActivity : Activity() {
             putExtra(GameActivity.EXTRA_RENDER_WIDTH, w)
             putExtra(GameActivity.EXTRA_RENDER_HEIGHT, h)
             putExtra(GameActivity.EXTRA_PSO_WARMUP, psoWarmup)
-            putExtra(GameActivity.EXTRA_PERF_DIAG, perfDiag)
+            putExtra(GameActivity.EXTRA_PERF_DIAG, dbg && perfDiag)
             putExtra(GameActivity.EXTRA_GPU_BREADCRUMBS, dbg && gpuBreadcrumbs)
             putExtra(GameActivity.EXTRA_AB_FLAGS, if (dbg) abFlags else 0)
             putExtra(GameActivity.EXTRA_LSFG_DLL, lsfgDll().takeIf { it.exists() }?.absolutePath ?: "")
+            putExtra(GameActivity.EXTRA_VK_DRIVER_DIR, driver?.dir?.absolutePath ?: "")
+            putExtra(GameActivity.EXTRA_VK_DRIVER_LIB, driver?.libraryName ?: "")
             putExtra(GameActivity.EXTRA_GAME_RAM_MB, gameRamMb)
             putExtra(GameActivity.EXTRA_FILES_CHECK,
                 filesCheck?.takeIf { filesCheckRoot == gameRoot }?.let { GameFiles.logLine(it) } ?: "")
@@ -1506,6 +1681,7 @@ class MainActivity : Activity() {
                 }
             }
             REQ_PICK_LSFG -> installLsfgDll(uri)
+            REQ_PICK_DRIVER -> installDriver(uri)
         }
     }
 

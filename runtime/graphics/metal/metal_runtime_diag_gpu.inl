@@ -105,7 +105,7 @@ bool g_bc_forensic = false;  // set by set_debug_options()
 // Launcher switch "performance diagnostics" (MetalDebugOptions::perf_diagnostics): sampled GPU timestamps
 // ("GPU profile" / "GPU top"), driver shader statistics and ir3 dumps. Off = none of them (and no HUD GPU load
 // fallback). Forensic breadcrumbs still bring their own timestamps.
-bool g_perf_diag = true;  // set by set_debug_options()
+bool g_perf_diag = false;  // set by set_debug_options(); default off since 0.1.303 (was true)
 // MetalDebugOptions::force_shader_quirks (marker cyport_shader_quirks): translation variants forced on top of what
 // the device needs; applied where the device's own needs are decided (driver self-test, subgroup properties).
 std::atomic<uint32_t> g_force_shader_quirks{0};
@@ -142,6 +142,13 @@ std::unordered_map<const void*, std::string> g_pass_trace;  // render encoder ->
 // tile, so a landed marker would only mean "done in some tile".
 constexpr uint32_t kDrawBcSlots = 65536;
 bool g_draw_bc_on = false;  // set with g_draw_bc_buf (ensure_bindless_infra): forensic mode + VK_AMD_buffer_marker
+// ARM Mali (no VK_AMD_buffer_marker; 0.1.305, ported from upstream 0.1.298 / Machlator): forensic runs still record
+// every draw's DrawBcInfo on the CPU, without the GPU marker (g_draw_bc_buf stays empty, so dump_pass_draws cannot
+// tell finished draws). What it gives: a fault address from VK_EXT_device_fault (or a frame stall) is traced to the
+// recorded draws whose bound buffers held it (name_draws_holding), and a stall dumps the newest draws outright
+// (dump_recent_draws). Set in set_debug_options(); off with the marker cyport_no_mali_draw_records.
+bool g_draw_bc_record_only = false;
+bool g_mali_draw_records = true;  // MetalDebugOptions::mali_draw_records
 vk::VkAllocatedBuffer g_draw_bc_buf{};
 std::atomic<uint32_t> g_draw_bc_seq{0};
 struct DrawBcBuf {
@@ -165,6 +172,77 @@ std::array<std::vector<uint32_t>, kBcSlots> g_bc_pass_draws;  // render-pass bre
 std::string describe_draw_buffer(uint64_t base, uint64_t addr);
 std::string describe_index_range(uint64_t ib_base, uint64_t ib_off, uint64_t count, uint32_t type_bytes,
                                  int64_t base_vertex);
+bool describe_fault_address(uint64_t addr);  // true when addr is inside a known buffer (logs the finding)
+// Defined with the image registry (metal_runtime_core_state.inl, 0.1.306): true when addr is inside a
+// driver-reported image / device-memory range (logs the finding, with the bindless slot label when known).
+bool describe_fault_address_images(uint64_t addr);
+// One bindless texture slot's diagnostics (metal_runtime_core_state.inl, 0.1.306): format, size, state, generation.
+std::string describe_slot_diag(uint32_t slot);
+// The VkImage handle of a bindless slot (metal_runtime_core_state.inl, 0.1.306): UINT32_MAX when the image is
+// not a game texture slot (driver-internal image, swapchain image, MetalFX-internal image).
+uint32_t slot_of_image(uint64_t image_handle);
+extern std::atomic<uint64_t> g_present_count;  // defined with the shared runtime state (core_state.inl)
+
+// Per-dispatch records (0.1.306): the 0.1.305 run proved the first fault address (0x200001c0) is inside no draw
+// buffer, so the faulting work is a compute dispatch or an image access — neither of which the draw ring
+// records. Forensic runs on Mali record every dispatch's shader, group counts and bound buffers / bindless
+// texture slots on the CPU, in a ring mirroring the draw ring. Fixed-size arrays: no heap allocation per
+// record. Set in ensure_bindless_infra alongside the draw ring; off with the marker
+// cyport_no_mali_dispatch_records. Zero cost when forensic breadcrumbs are off.
+constexpr uint32_t kDispatchBcSlots = 16384;
+bool g_dispatch_bc_record_only = false;
+bool g_mali_dispatch_records = true;  // MetalDebugOptions::mali_dispatch_records
+bool g_mali_image_ranges = true;      // MetalDebugOptions::mali_image_ranges
+std::atomic<uint32_t> g_dispatch_bc_seq{0};
+struct DispatchBcBuf {
+    uint8_t slot = 0;   // [[buffer(n)]]
+    uint64_t base = 0;  // device address of the bound MTLBuffer (cs_buf_base)
+    uint64_t addr = 0;  // address the shader gets (base + offset)
+};
+struct DispatchBcTex {
+    uint32_t slot = 0;    // StageArgs textures[] index, or UINT32_MAX for a direct MetalFX texture
+    uint32_t gpu_id = 0;  // bindless slot (gpu_id - 0x10000001)
+};
+struct DispatchBcInfo {
+    std::string desc;  // kind, shader, groups
+    uint64_t frame = 0;
+    uint32_t seq = 0;  // g_dispatch_bc_seq at record time
+    uint8_t kind = 0;  // 0 direct, 1 threads, 2 indirect, 3 bc-decode, 4 mtlfx-taau, 5 mtlfx-rcas, 6 mtlfx-fg
+    uint64_t indirect_addr = 0, indirect_off = 0;  // indirect only: the args buffer VA + offset
+    DispatchBcBuf bufs[8];
+    uint8_t n_bufs = 0, bufs_overflow = 0;
+    DispatchBcTex texs[8];
+    uint8_t n_texs = 0, texs_overflow = 0;
+    // bc-decode only: the decode's source / destination buffer VAs and BC mode (1..10: BC1..BC7, see bcn.inl).
+    uint64_t bc_src = 0, bc_dst = 0;
+    uint32_t bc_mode = 0;
+};
+std::mutex g_dispatch_bc_mtx;
+std::vector<DispatchBcInfo>* g_dispatch_bc_info = nullptr;  // kDispatchBcSlots entries, guarded by g_dispatch_bc_mtx
+
+// Records one compute dispatch in the ring. The caller fills `in` (desc, kind, bindings) — no resolution here,
+// no second lock: only g_dispatch_bc_mtx. No-op unless the dispatch records are on (forensic breadcrumbs +
+// mali_dispatch_records). The frame is read here so every site gets it the same way.
+void record_dispatch_locked(DispatchBcInfo in) {
+    if (!g_dispatch_bc_record_only || !g_dispatch_bc_info) return;
+    in.frame = g_present_count.load(std::memory_order_relaxed);
+    uint32_t seq = g_dispatch_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (seq == 0) seq = g_dispatch_bc_seq.fetch_add(1, std::memory_order_relaxed) + 1;  // 0 means "never written"
+    in.seq = seq;
+    std::lock_guard lock(g_dispatch_bc_mtx);
+    (*g_dispatch_bc_info)[seq % kDispatchBcSlots] = std::move(in);
+}
+
+// Adds one bound texture to a dispatch record (MetalFX sites: textures bound through descriptor sets, not
+// StageArgs). slot = UINT32_MAX marks a direct texture (no StageArgs index); gpu_id is the bindless slot.
+void add_dispatch_tex(DispatchBcInfo& in, const CypMTLTexture* t) {
+    if (!t || t->gpu_id < 0x10000001ULL) return;
+    if (in.n_texs < 8) {
+        in.texs[in.n_texs++] = {UINT32_MAX, static_cast<uint32_t>(t->gpu_id - 0x10000001ULL)};
+    } else {
+        ++in.texs_overflow;
+    }
+}
 
 void trace_submit(CypMTLCommandBuffer* cb, uint64_t frame) {
     std::string own = take_cb_trace(cb);
@@ -605,6 +683,9 @@ void init_gpu_timestamps(VkDevice dev) {
         g_ts_pool = VK_NULL_HANDLE;
         return;
     }
+    // Let VkContext reset this pool on a swapchain recreate (0.1.303): after the queue is drained, stale slots
+    // must not be read back for submission numbers issued after the rebuild.
+    if (g_vk) g_vk->set_timestamp_query_pool(g_ts_pool, kBcSlots);
     g_ts_period_ns = props.limits.timestampPeriod;
     g_ts_mask = bits >= 64 ? ~0ULL : ((1ULL << bits) - 1);
     CYP_LOGI(kTag, "GPU timestamps on: period %.3f ns, %u valid bits", g_ts_period_ns, bits);
@@ -881,9 +962,295 @@ std::string breadcrumb_stage_tag(const std::string& tok, const char* stage) {
 // follows seconds later sees a window of newer submissions that never started and must not blame those.
 std::atomic<bool> g_bc_hang_dumped{false};
 
+// A fault address, after the fault-pointer scan (scan_buffers_for_fault_pointers) or a polled VK_EXT_device_fault
+// report: `hit` is the GPU address of a qword in game memory that holds the faulting pointer (or the fault address
+// itself). Names the newest recorded draws (per-draw records: g_draw_bc_record_only on Mali) whose bound vertex /
+// fragment buffer covered `hit` within kWindow bytes from the address the shader got: the shader of such a draw read
+// that buffer, and `+offset` is the field it read the pointer from (an argument buffer slot). Index buffers match
+// too (the fork's records carry them): a hit inside an index buffer means the draw's indices were read from there.
+// Argument-buffer rings are reused, so only the newest users can have read the value that is there now. Caller
+// holds no lock (takes g_draw_bc_mtx).
+void name_draws_holding(uint64_t hit) {
+    if (!g_draw_bc_info) return;
+    constexpr uint64_t kWindow = 0x1000;
+    struct Match {
+        uint32_t seq;
+        uint8_t stage;  // 0 vertex, 1 fragment, 2 index
+        uint8_t slot;
+        uint64_t off;
+    };
+    std::vector<Match> m;
+    std::lock_guard dlock(g_draw_bc_mtx);
+    const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
+    for (uint32_t k = 0; k < kDrawBcSlots && k < issued; ++k) {
+        const uint32_t s = issued - k;  // newest first
+        const DrawBcInfo& in = (*g_draw_bc_info)[s % kDrawBcSlots];
+        for (const DrawBcBuf& b : in.bufs) {
+            if (b.addr && hit >= b.addr && hit - b.addr < kWindow) m.push_back({s, b.stage, b.slot, hit - b.addr});
+        }
+        if (in.ib_type_bytes && in.ib_base && hit >= in.ib_base && hit - in.ib_base < in.ib_size)
+            m.push_back({s, 2, 0, hit - in.ib_base});
+        if (m.size() >= 4) break;
+    }
+    if (m.empty()) {
+        CYP_LOGE("CYP_MTL", "    0x%llx: no recorded draw (last %u) was given a buffer covering it",
+                 static_cast<unsigned long long>(hit), std::min(issued, kDrawBcSlots));
+        return;
+    }
+    for (const Match& x : m) {
+        const DrawBcInfo& in = (*g_draw_bc_info)[x.seq % kDrawBcSlots];
+        if (x.stage == 2) {
+            CYP_LOGE("CYP_MTL", "    0x%llx = index buffer +0x%llx of draw #%u (frame %llu, %u draws before the newest): %s",
+                     static_cast<unsigned long long>(hit), static_cast<unsigned long long>(x.off), x.seq,
+                     static_cast<unsigned long long>(in.frame), issued - x.seq, in.desc.c_str());
+        } else {
+            CYP_LOGE("CYP_MTL", "    0x%llx = %s buffer(%u) +0x%llx of draw #%u (frame %llu, %u draws before the newest): %s",
+                     static_cast<unsigned long long>(hit), x.stage ? "fragment" : "vertex", x.slot,
+                     static_cast<unsigned long long>(x.off), x.seq, static_cast<unsigned long long>(in.frame),
+                     issued - x.seq, in.desc.c_str());
+        }
+    }
+}
+
+// A fault address, after describe_fault_address(): names the newest recorded dispatches whose bound compute
+// buffer covered `hit` within kWindow bytes from the address the shader got, or whose bound storage image the
+// driver-reported image registry places `hit` inside. Mirrors name_draws_holding; the buffer test is the same
+// window, the image test is containment in a BIND range whose VkImage resolves to one of the dispatch's bound
+// texture slots. Caller holds no lock (takes g_dispatch_bc_mtx; the image lookup takes only the registry's own
+// lock inside VkContext, never two ring mutexes at once).
+void name_dispatches_holding(uint64_t hit) {
+    if (!g_dispatch_bc_info) return;
+    constexpr uint64_t kWindow = 0x1000;
+    struct Match {
+        uint32_t seq;
+        uint8_t what;  // 0 compute buffer, 1 bc-decode source, 2 bc-decode destination
+        uint8_t slot;
+        uint64_t off;
+    };
+    std::vector<Match> m;
+    {
+        // Held through the scan AND the printing (the ring slot of a match must not be overwritten by another
+        // recording thread between the two), then released: the image part below takes the registry's own lock
+        // (inside VkContext) and g_bindless_mtx, neither of which may be taken while holding a ring mutex.
+        std::lock_guard dlock(g_dispatch_bc_mtx);
+        const uint32_t issued = g_dispatch_bc_seq.load(std::memory_order_relaxed);
+        for (uint32_t k = 0; k < kDispatchBcSlots && k < issued; ++k) {
+            const uint32_t s = issued - k;  // newest first
+            const DispatchBcInfo& in = (*g_dispatch_bc_info)[s % kDispatchBcSlots];
+            for (const DispatchBcBuf& b : in.bufs) {
+                if (b.addr && hit >= b.addr && hit - b.addr < kWindow) m.push_back({s, 0, b.slot, hit - b.addr});
+            }
+            if (in.bc_src && hit >= in.bc_src && hit - in.bc_src < kWindow)
+                m.push_back({s, 1, 0, hit - in.bc_src});
+            if (in.bc_dst && hit >= in.bc_dst && hit - in.bc_dst < kWindow)
+                m.push_back({s, 2, 0, hit - in.bc_dst});
+            if (m.size() >= 4) break;
+        }
+        if (m.empty()) {
+            CYP_LOGE("CYP_MTL", "    0x%llx: no recorded dispatch (last %u) bound a buffer covering it",
+                     static_cast<unsigned long long>(hit), std::min(issued, kDispatchBcSlots));
+        }
+        for (const Match& x : m) {
+            const DispatchBcInfo& in = (*g_dispatch_bc_info)[x.seq % kDispatchBcSlots];
+            const char* what = x.what == 0 ? "compute buffer" : x.what == 1 ? "bc-decode source" : "bc-decode destination";
+            CYP_LOGE("CYP_MTL", "    0x%llx = %s(%u) +0x%llx of dispatch #%u (frame %llu, %u dispatches before the newest): %s",
+                     static_cast<unsigned long long>(hit), what, x.slot, static_cast<unsigned long long>(x.off), x.seq,
+                     static_cast<unsigned long long>(in.frame), issued - x.seq, in.desc.c_str());
+        }
+    }
+    // Image: the range holding `hit` (if any) belongs to one VkImage; that image resolves to a bindless slot, and
+    // the newest dispatch that bound that slot is the one that wrote it. No match here is itself an answer (the
+    // address is in no dispatch's image either).
+    bool image_match = false;
+    if (g_vk) {
+        const vk::VkContext::ImageRangeHit img = g_vk->describe_image_address(hit);
+        if (img.hit && img.object_type == VK_OBJECT_TYPE_IMAGE && !img.internal) {
+            const uint32_t slot = slot_of_image(img.object);
+            if (slot != UINT32_MAX) {
+                std::lock_guard dlock(g_dispatch_bc_mtx);
+                const uint32_t issued2 = g_dispatch_bc_seq.load(std::memory_order_relaxed);
+                for (uint32_t k = 0; k < kDispatchBcSlots && k < issued2; ++k) {
+                    const uint32_t s = issued2 - k;  // newest first
+                    const DispatchBcInfo& in = (*g_dispatch_bc_info)[s % kDispatchBcSlots];
+                    for (const DispatchBcTex& t : in.texs) {
+                        if (t.gpu_id != slot) continue;
+                        CYP_LOGE("CYP_MTL", "    0x%llx = storage image slot %u +0x%llx of dispatch #%u (frame %llu, "
+                                 "%u dispatches before the newest): %s",
+                                 static_cast<unsigned long long>(hit), slot, static_cast<unsigned long long>(img.off),
+                                 s, static_cast<unsigned long long>(in.frame), issued2 - s, in.desc.c_str());
+                        image_match = true;
+                        break;
+                    }
+                    if (image_match) break;
+                }
+            }
+        }
+    }
+    if (!image_match) {
+        CYP_LOGE("CYP_MTL", "    0x%llx: no recorded dispatch bound a storage image covering it",
+                 static_cast<unsigned long long>(hit));
+    }
+}
+
+// Shared fault-dump budget (0.1.306): one slot per fault / stall / slow-fence event covers BOTH the draw dump and
+// the dispatch dump, so the log volume per fault does not double.
+std::atomic<uint32_t> g_fault_dump_budget{0};
+
+// Stall / polled-fault dump (Mali per-draw records): the newest `count` recorded draws, with the buffers they were
+// given, so a fault that never loses the device can still be attributed to the work that was in flight. Called
+// only from dump_fault_records, which owns the budget. Observation only: reads the ring under g_draw_bc_mtx and
+// describes buffers (g_buf_range_mtx, same order as dump_pass_draws); it never touches GPU state.
+void dump_recent_draws_body(const char* reason, uint32_t n, uint32_t count = 32) {
+    if (!g_draw_bc_record_only || !g_draw_bc_info) return;
+    const uint32_t issued = g_draw_bc_seq.load(std::memory_order_relaxed);
+    const uint32_t total = std::min(issued, kDrawBcSlots);
+    if (total == 0) {
+        CYP_LOGE("CYP_MTL", "Per-draw records (%s, dump %u/4): no draws recorded yet", reason, n);
+        return;
+    }
+    const uint32_t show = std::min(count, total);
+    CYP_LOGE("CYP_MTL", "Per-draw records (%s, dump %u/4): newest %u of %u recorded draws (CPU only, no GPU marker):",
+             reason, n, show, total);
+    std::lock_guard dlock(g_draw_bc_mtx);
+    for (uint32_t k = 0; k < show; ++k) {
+        const uint32_t s = issued - k;  // newest first
+        const DrawBcInfo& in = (*g_draw_bc_info)[s % kDrawBcSlots];
+        CYP_LOGE("CYP_MTL", "  #%u (frame %llu, %u draws before the newest): %s", s,
+                 static_cast<unsigned long long>(in.frame), k, in.desc.c_str());
+        if (in.ib_type_bytes) {
+            CYP_LOGE("CYP_MTL", "      index buffer: %s",
+                     describe_index_range(in.ib_base, in.ib_off, in.ib_count, in.ib_type_bytes, in.base_vertex).c_str());
+        }
+        for (const DrawBcBuf& b : in.bufs) {
+            CYP_LOGE("CYP_MTL", "      %s buffer(%u): %s", b.stage ? "fragment" : "vertex", b.slot,
+                     describe_draw_buffer(b.base, b.addr).c_str());
+        }
+    }
+}
+
+// Stall / polled-fault dump (Mali per-dispatch records, 0.1.306): the newest `count` recorded dispatches, with the
+// buffers and texture slots they were given. Called only from dump_fault_records, which owns the budget. Same
+// observation-only shape as the draw dump (ring under g_dispatch_bc_mtx; buffer labels under g_buf_range_mtx and
+// slot metadata under g_bindless_mtx nested inside it, the established ring -> range order as in
+// dump_pass_draws); it never touches GPU state.
+void dump_recent_dispatches_body(const char* reason, uint32_t n, uint32_t count = 32) {
+    if (!g_dispatch_bc_record_only || !g_dispatch_bc_info) return;
+    const uint32_t issued = g_dispatch_bc_seq.load(std::memory_order_relaxed);
+    const uint32_t total = std::min(issued, kDispatchBcSlots);
+    if (total == 0) {
+        CYP_LOGE("CYP_MTL", "Per-dispatch records (%s, dump %u/4): no dispatches recorded yet", reason, n);
+        return;
+    }
+    const uint32_t show = std::min(count, total);
+    CYP_LOGE("CYP_MTL", "Per-dispatch records (%s, dump %u/4): newest %u of %u recorded dispatches (CPU only, no GPU marker):",
+             reason, n, show, total);
+    std::lock_guard dlock(g_dispatch_bc_mtx);
+    for (uint32_t k = 0; k < show; ++k) {
+        const uint32_t s = issued - k;  // newest first
+        const DispatchBcInfo& in = (*g_dispatch_bc_info)[s % kDispatchBcSlots];
+        CYP_LOGE("CYP_MTL", "  #%u (frame %llu, %u dispatches before the newest): %s", s,
+                 static_cast<unsigned long long>(in.frame), k, in.desc.c_str());
+        if (in.indirect_addr) {
+            CYP_LOGE("CYP_MTL", "      indirect args: %s", describe_indirect_args(in.indirect_addr).c_str());
+        }
+        if (in.bc_mode) {
+            CYP_LOGE("CYP_MTL", "      bc-decode: src %s dst %s",
+                     describe_draw_buffer(in.bc_src, in.bc_src).c_str(),
+                     describe_draw_buffer(in.bc_dst, in.bc_dst).c_str());
+        }
+        for (const DispatchBcBuf& b : in.bufs) {
+            CYP_LOGE("CYP_MTL", "      compute buffer(%u): %s", b.slot,
+                     describe_draw_buffer(b.base, b.addr).c_str());
+        }
+        for (const DispatchBcTex& t : in.texs) {
+            CYP_LOGE("CYP_MTL", "      %s texture slot %u: %s", t.slot == UINT32_MAX ? "storage image" : "texture",
+                     t.gpu_id, describe_slot_diag(t.gpu_id).c_str());
+        }
+        if (in.bufs_overflow) {
+            CYP_LOGE("CYP_MTL", "      (+%u more compute buffers, cap 8)", in.bufs_overflow);
+        }
+        if (in.texs_overflow) {
+            CYP_LOGE("CYP_MTL", "      (+%u more textures, cap 8)", in.texs_overflow);
+        }
+    }
+}
+
+// One fault / stall / slow-fence event dumps BOTH rings under one budget slot (0.1.306). Rate-limited to 4 dumps
+// per run (the fault rate in Seif's runs is ~2/s; the log must stay readable).
+void dump_fault_records(const char* reason, uint32_t count = 32) {
+    const uint32_t n = g_fault_dump_budget.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n > 4) {
+        if (n == 5)
+            CYP_LOGW("CYP_MTL", "Fault records: dump budget exhausted (4/run): further stalls/faults will not dump the rings");
+        return;
+    }
+    dump_recent_draws_body(reason, n, count);
+    dump_recent_dispatches_body(reason, n, count);
+}
+
+// Backwards-compatible entry point (stall / slow-fence / poll callers): now dumps both rings under one budget slot.
+void dump_recent_draws(const char* reason, uint32_t count = 32) {
+    dump_fault_records(reason, count);
+}
+
+// VK_EXT_device_fault is poll-based (there is no fault callback): once a second the stall sampler asks the driver
+// whether a new fault address appeared since the last poll. A new address is attributed immediately (cheap: the
+// buffer lookup + the newest recorded draws holding it) and the newest draws are dumped, so the frequent
+// GROUP_ERROR_FATALs that never lose the device and never stall a frame still leave an attribution in the log.
+// The full fault-pointer scan (~0.5 s) stays on the DEVICE_LOST path only. No-op unless the records are on.
+void poll_device_fault_once() {
+    if (!g_draw_bc_record_only || !g_draw_bc_info || !g_vk) return;
+    const std::vector<uint64_t> addrs = g_vk->query_device_fault_quiet();
+    if (addrs.empty()) return;
+    static std::vector<uint64_t> s_seen;  // fault addresses already attributed this run (linear: few distinct sites)
+    for (uint64_t a : addrs) {
+        if (a == 0 || a < 0x100000) continue;
+        bool seen = false;
+        for (uint64_t s : s_seen) {
+            if (s == a) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) continue;  // same fault site as before: no new information
+        s_seen.push_back(a);
+        CYP_LOGE("CYP_MTL", "Device fault (polled, VK_EXT_device_fault): new fault address 0x%llx",
+                 static_cast<unsigned long long>(a));
+        describe_fault_address(a);
+        describe_fault_address_images(a);
+        name_draws_holding(a);
+        name_dispatches_holding(a);
+        dump_recent_draws("device fault");
+    }
+}
+
 // Per-draw breadcrumbs of the suspect render pass `pass_seq` (caller holds g_trace_mtx): which draw did not finish,
 // and the buffers that draw and the next one were given.
 void dump_pass_draws(uint32_t pass_seq) {
+    if (g_draw_bc_record_only && g_draw_bc_info) {
+        // Mali: no GPU marker, so no "first unfinished draw"; list how many draws the pass had and its distinct draw
+        // descriptions (pipelines), so name_draws_holding's results can be matched to this pass.
+        const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
+        CYP_LOGE("CYP_MTL", "  per-draw records of #%u (CPU only, no GPU marker on this driver): %zu draws", pass_seq,
+                 draws.size());
+        std::lock_guard dlock(g_draw_bc_mtx);
+        std::vector<std::string> seen;
+        for (size_t k = 0; k < draws.size() && seen.size() < 24; ++k) {
+            const DrawBcInfo& in = (*g_draw_bc_info)[draws[k] % kDrawBcSlots];
+            const std::string key = in.desc.substr(0, in.desc.find(" count="));
+            bool dup = false;
+            for (const std::string& s : seen) {
+                if (s == key) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            seen.push_back(key);
+            CYP_LOGE("CYP_MTL", "    draw %zu (#%u): %s", k + 1, draws[k], in.desc.c_str());
+        }
+        return;
+    }
     if (!g_draw_bc_on || !g_draw_bc_buf.mapped || !g_draw_bc_info) return;
     const std::vector<uint32_t>& draws = g_bc_pass_draws[pass_seq % kBcSlots];
     if (draws.empty()) {

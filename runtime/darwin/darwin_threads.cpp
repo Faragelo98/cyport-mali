@@ -669,7 +669,13 @@ void unbind_self(const char* why) {
     }
 }
 
+}  // namespace
+
 // One line with every switch, and the CPU layout, once the log file is open (the launcher sets the switches before).
+// Public (thread_policy.hpp) since 0.1.303: the setters no longer call it themselves — they used to fire it on the
+// first call, before the other switches were set, so the 0.1.302 line said "plain" while the behaviour was STAGED.
+// apply_ab_switches() calls it once with every switch applied; apply_runtime_thread_policy() still calls it too,
+// for paths where apply_ab_switches() never ran.
 void log_thread_policy_once() {
     if (g_policy_logged.load(std::memory_order_relaxed)) return;
     if (get_log_file_fd() < 0) return;
@@ -694,7 +700,7 @@ void log_thread_policy_once() {
     }
     CYP_LOGI("CYP_THR", "Thread policy (runtime A/B, audit D4/D2): runtime threads %s | big-core affinity of QoS "
              "user-interactive/initiated threads: %s | CPU count told to the game: %s | sched_yield: %s | QoS classes "
-             "-> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (experiment)" : "off", cpus,
+             "-> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (0.1.303 default)" : "off", cpus,
              g_staged_yield.load(std::memory_order_relaxed)
                  ? "STAGED (experiment): ~300 ns pause x4, then sched_yield to the 64th call in a row, then 50 us sleeps"
                  : "plain (each call is sched_yield)",
@@ -704,20 +710,16 @@ void log_thread_policy_once() {
              l.big_count ? l.big_list : "none", l.big_count, l.cpus);
 }
 
-}  // namespace
-
 void set_runtime_thread_policy(bool enabled) {
     g_rt_policy.store(enabled, std::memory_order_relaxed);
     CYP_LOGI("CYP_THR", "Thread policy: runtime threads %s", enabled ? "interactive priority + 10 us timer slack (new)"
                                                                        : "inherit priority and timer slack (old path)");
-    log_thread_policy_once();
 }
 
 void set_big_core_affinity(bool enabled) {
     g_big_affinity.store(enabled, std::memory_order_relaxed);
     CYP_LOGI("CYP_THR", "Thread policy: big-core affinity of interactive QoS threads %s",
              enabled ? "ON (experiment)" : "off");
-    log_thread_policy_once();
 }
 
 void set_reported_cpu_count(int count) {
@@ -725,13 +727,11 @@ void set_reported_cpu_count(int count) {
     g_cpu_count_override.store(n, std::memory_order_relaxed);
     CYP_LOGI("CYP_THR", "Thread policy: CPU count told to the game %d%s (the system has %ld online)", n,
              n ? " (experiment)" : " = the cores the process may use", sysconf(_SC_NPROCESSORS_ONLN));
-    log_thread_policy_once();
 }
 
 void set_staged_yield(bool enabled) {
     g_staged_yield.store(enabled, std::memory_order_relaxed);
     CYP_LOGI("CYP_THR", "Thread policy: sched_yield %s", enabled ? "STAGED (experiment)" : "plain");
-    log_thread_policy_once();
 }
 
 // Without the experiment override: the cores this process may use, not the online count, so a phone with a different

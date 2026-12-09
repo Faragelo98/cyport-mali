@@ -41,6 +41,7 @@ add_library(cyport SHARED
     "${RUNTIME_DIR}/graphics/vulkan/vk_context.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/gpu_allocator.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/vk_dispatch.cpp"
+    "${RUNTIME_DIR}/graphics/vulkan/vk_driver_loader.cpp"
     "${RUNTIME_DIR}/graphics/vulkan/perf_hint.cpp"
     "${RUNTIME_DIR}/graphics/framegen/lsfg_host.cpp"
     "${RUNTIME_DIR}/graphics/metal/metal_shaders.cpp"
@@ -73,6 +74,15 @@ target_compile_options(cyport PRIVATE -fno-semantic-interposition)
 # Lock discipline checked at build time (runtime/core/thread_annotations.hpp).
 target_compile_options(cyport PRIVATE -Wthread-safety -D_LIBCPP_ENABLE_THREAD_SAFETY_ANNOTATIONS)
 # No vulkan: entry points are loaded at run time (runtime/graphics/vulkan/vk_dispatch.hpp).
+
+# Custom Vulkan driver hook: -z global, no libc++. The launcher installs adrenotools-style driver
+# packages (meta.json + .so); vk_driver_loader.cpp loads a private copy of libvulkan.so whose HAL
+# request is intercepted by this hook, which loads the chosen driver's .so instead.
+add_library(cyp_vkhook SHARED "${RUNTIME_DIR}/graphics/vulkan/vk_driver_hook.cpp")
+target_include_directories(cyp_vkhook PRIVATE "${RUNTIME_DIR}")
+target_compile_options(cyp_vkhook PRIVATE -fno-exceptions -fno-rtti -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(cyp_vkhook PRIVATE -nostdlib++ -Wl,-z,global)
+target_link_libraries(cyp_vkhook PRIVATE dl log)
 target_link_libraries(cyport PRIVATE android dl aaudio log)
 
 # LSFG frame generation, a library of its own (runtime/third_party/README.md): Bannerlator's port of the Lossless

@@ -215,6 +215,106 @@ std::vector<InitImageOp> g_init_images CYP_GUARDED_BY(g_init_mtx);
 std::unordered_map<VkImage, size_t> g_init_image_index CYP_GUARDED_BY(g_init_mtx);  // image -> g_init_images index
 std::vector<InitCopy> g_init_copies CYP_GUARDED_BY(g_init_mtx);
 
+// Deferred zeroing of a new sub-allocated texture (issue 3): a range of the GPU allocator may hold a destroyed
+// resource's data, so Metal's zeroed contents need a vkCmdFillBuffer — but most streamed textures are fully written by
+// replaceRegion copies before anything can read them, and the fill is pure waste there (11,255 textures, 369 MiB in
+// one load window of log 124430). So creation only registers the range here; the fill is recorded when the batch's
+// image work is recorded (record_pending_zero_fills_locked, ahead of every copy), and dropped outright once queued
+// copies covered every mip/layer pair of the texture (pending_tex_zero_note_copy_locked).
+//
+// Why the skip is sound: the copies are recorded into the init batch, which is submitted before the next commit's
+// command buffers, and a texture created after a command buffer was committed cannot be read by it — so a fully
+// covered texture is entirely the game's data before any shader read. Anything not fully covered still gets its fill,
+// recorded before its copies in the same batch. Blit copies (copyFromBuffer->Tex) are NOT counted: they land in a
+// game command buffer, whose commit order relative to the fill's batch is not provable from here — a texture read in
+// a command buffer committed before its blit copy would see stale data instead of zeros. Render-target clears are
+// not counted either (no hook at render-pass begin proves a full clear before first read); those textures keep the fill.
+struct PendingTexZero {
+    VkImage image = VK_NULL_HANDLE;
+    VkBuffer whole = VK_NULL_HANDLE;  // the sub-allocator block's buffer
+    VkDeviceSize off = 0, size = 0;   // the texture's range in it
+    uint32_t mips = 1, layers = 1, width = 1, height = 1, depth = 1;
+    // One bit per (mip, layer) pair fully written by a queued copy; the fill is skipped once all are set. Empty when
+    // there are more pairs than the mask holds (a many-layered cube array): never proven full, so the fill is kept.
+    std::vector<uint64_t> covered;
+    uint32_t covered_n = 0;
+};
+std::unordered_map<VkImage, PendingTexZero> g_pending_tex_zero CYP_GUARDED_BY(g_init_mtx);
+
+// A new sub-allocated texture: its range may hold a destroyed resource's data. Caller holds g_init_mtx; `whole/off/
+// size` are the range suballoc_range() returned for it. Called next to init_image_create_locked, so the entry and the
+// image's queued create op appear together (the sweep below only ever sees entries whose ops are still queued).
+void pending_tex_zero_add_locked(VkImage img, VkBuffer whole, VkDeviceSize off, VkDeviceSize size, uint32_t mips,
+                                 uint32_t layers, uint32_t w, uint32_t h, uint32_t d) CYP_REQUIRES(g_init_mtx) {
+    if (img == VK_NULL_HANDLE || whole == VK_NULL_HANDLE || size == 0) return;
+    PendingTexZero p;
+    p.image = img;
+    p.whole = whole;
+    p.off = off;
+    p.size = size;
+    p.mips = std::max(1u, mips);
+    p.layers = std::max(1u, layers);
+    p.width = std::max(1u, w);
+    p.height = std::max(1u, h);
+    p.depth = std::max(1u, d);
+    const uint32_t pairs = p.mips * p.layers;
+    if (pairs <= 128) p.covered.assign((pairs + 63) / 64, 0);
+    g_pending_tex_zero[img] = std::move(p);
+}
+
+// A queued replaceRegion copy into `img` (init batch): marks the (mip, layer) pairs it fully covers. When every pair
+// is covered the texture's contents are entirely the game's, so the creation fill is dropped. Caller holds g_init_mtx.
+void pending_tex_zero_note_copy_locked(VkImage img, const VkBufferImageCopy& region) CYP_REQUIRES(g_init_mtx) {
+    auto it = g_pending_tex_zero.find(img);
+    if (it == g_pending_tex_zero.end() || it->second.covered.empty()) return;
+    PendingTexZero& p = it->second;
+    const uint32_t mip = region.imageSubresource.mipLevel;
+    const uint32_t layer = region.imageSubresource.baseArrayLayer;
+    if (mip >= p.mips || layer >= p.layers) return;
+    // A copy fully covers its pair only from the origin over the whole mip extent (3D: the whole depth at that mip).
+    const uint32_t ew = std::max(1u, p.width >> mip), eh = std::max(1u, p.height >> mip);
+    const uint32_t ed = p.depth > 1 ? std::max(1u, p.depth >> mip) : 1u;
+    if (region.imageOffset.x != 0 || region.imageOffset.y != 0 || region.imageOffset.z != 0 ||
+        region.imageExtent.width != ew || region.imageExtent.height != eh || region.imageExtent.depth != ed) {
+        return;
+    }
+    const uint32_t bit = mip * p.layers + layer;
+    uint64_t& word = p.covered[bit / 64];
+    if ((word & (1ULL << (bit % 64))) == 0) {
+        word |= 1ULL << (bit % 64);
+        if (++p.covered_n >= p.mips * p.layers) {
+            g_stat_tex_zero_skipped.fetch_add(1, std::memory_order_relaxed);
+            g_stat_tex_zero_skipped_bytes.fetch_add(p.size, std::memory_order_relaxed);
+            g_pending_tex_zero.erase(it);
+        }
+    }
+}
+
+// The image is gone (reap_released_resources, before its range can be handed out again): its fill is moot — the
+// range's next owner registers its own. Locks g_init_mtx itself.
+void pending_tex_zero_cancel(VkImage img) {
+    if (img == VK_NULL_HANDLE) return;
+    std::lock_guard init_lock(g_init_mtx);
+    g_pending_tex_zero.erase(img);
+}
+
+// Records the creation fill of every texture that is still unproven (no queued copy has covered all of it) into the
+// init batch, ahead of the image work recorded below: the fill is on the sub-allocator block's buffer, and the batch's
+// opening barrier orders it before the transitions and copies. Called first by every record_init_images_locked, so a
+// fill is never recorded after a copy of the same image. Caller holds g_init_mtx.
+void record_pending_zero_fills_locked() CYP_REQUIRES(g_init_mtx) {
+    if (g_pending_tex_zero.empty()) return;
+    VkCommandBuffer cmd = init_cmd_locked();
+    if (cmd == VK_NULL_HANDLE) return;  // logged by init_begin_locked; the fills are dropped with the batch
+    for (const auto& [img, p] : g_pending_tex_zero) {
+        (void)img;
+        vkCmdFillBuffer(cmd, p.whole, p.off, p.size, 0);
+        g_stat_tex_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
+        g_stat_tex_gpu_zeroed_bytes.fetch_add(p.size, std::memory_order_relaxed);
+    }
+    g_pending_tex_zero.clear();
+}
+
 // Staging buffer pool for replaceRegion uploads (each upload used to vkAllocateMemory + map + free its
 // own buffer). Sizes are rounded up to a power of two (>= 64 KiB) so buffers get reused; buffers come
 // back when their init batch completed.
@@ -381,6 +481,7 @@ VkCommandBuffer init_begin_locked() CYP_REQUIRES(g_init_mtx) {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cmd, &bi);
+    bcn::invalidate_cmd(cmd);  // a recycled handle must not inherit a stale BC decode bind (bcn.inl)
     return cmd;
 }
 
@@ -404,7 +505,13 @@ VkCommandBuffer init_cmd_locked() CYP_REQUIRES(g_init_mtx) {
 // Caller holds g_init_mtx. Records the queued image work of the init batch (see InitImageOp). `closing`: also the
 // batch's closing full barrier, which then carries the barrier back into the home layouts.
 void record_init_images_locked(bool closing) CYP_REQUIRES(g_init_mtx) {
+    // First: the creation fill of every texture still unproven, ahead of every copy recorded below.
+    record_pending_zero_fills_locked();
     if (g_init_images.empty()) return;
+    // A BC decode batch open on this command buffer ends here: its closing barrier lands before the copies that
+    // read the decoded texels (the pre-copy barrier below would order them too, but the batch must not stay open
+    // past the copies).
+    bcn::close_batch(g_init_cmd);
     if (g_init_cmd == VK_NULL_HANDLE) g_init_cmd = init_begin_locked();
     if (g_init_cmd == VK_NULL_HANDLE) {  // logged by init_begin_locked
         g_init_images.clear();
@@ -527,6 +634,7 @@ void init_image_upload_locked(VkImage img, VkImageAspectFlags aspect, uint32_t m
     op.home = home;
     op.copies.push_back(static_cast<uint32_t>(g_init_copies.size()));
     g_init_copies.push_back({src, img, region});
+    pending_tex_zero_note_copy_locked(img, region);
 }
 
 // Caller (a commit) holds g_submit_mtx and g_init_mtx. Submits pending init work ahead of the caller's next
@@ -535,6 +643,8 @@ void flush_init_locked(uint64_t seq) CYP_REQUIRES(g_submit_mtx, g_init_mtx) {
     if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return;
     reap_init_batches_locked(false);
     if (g_init_cmd == VK_NULL_HANDLE && g_init_images.empty()) return;
+    // No decode batch may stay open past the submit: close it (its barrier) before the image work is recorded.
+    bcn::close_batch(g_init_cmd);
     if (!g_init_images.empty()) {
         record_init_images_locked(true);
         if (g_init_cmd == VK_NULL_HANDLE) return;  // no command buffer (logged): nothing to submit

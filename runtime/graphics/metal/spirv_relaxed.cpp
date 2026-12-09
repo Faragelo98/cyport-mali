@@ -27,6 +27,7 @@ constexpr uint32_t kSpirvMagic = 0x07230203u;
 
 // SPIR-V opcodes the pass reads.
 enum : uint16_t {
+    kOpTypeVoid = 19,
     kOpExtInstImport = 11, kOpExtInst = 12, kOpTypeFloat = 22, kOpTypeVector = 23, kOpTypePointer = 32,
     kOpConstant = 43, kOpConstantComposite = 44, kOpFunction = 54, kOpFunctionParameter = 55, kOpFunctionEnd = 56,
     kOpFunctionCall = 57, kOpVariable = 59, kOpImageTexelPointer = 60, kOpLoad = 61, kOpStore = 62,
@@ -36,6 +37,7 @@ enum : uint16_t {
     kOpLabel = 248, kOpBranchConditional = 250, kOpSwitch = 251, kOpReturnValue = 254,
 };
 constexpr uint32_t kDecorationRelaxedPrecision = 0, kDecorationBuiltIn = 11, kBuiltInFragCoord = 15;
+constexpr uint32_t kGlslFClamp = 43, kGlslNClamp = 81;
 constexpr uint32_t kScOutput = 3, kScPrivate = 6, kScFunction = 7;
 constexpr uint32_t kGlslFract = 10, kGlslNormalize = 69;
 
@@ -77,6 +79,8 @@ bool has_type_and_result(uint16_t op) {
 }
 
 // Results whose every operand must stay full precision (precision changes behaviour there, not only colour).
+// Function calls are NOT in here: since 0.1.303 an argument stays full only when the matching parameter reaches a
+// sink inside the callee (interprocedural taint, below), and a call result only when the callee's return value does.
 bool operands_are_sinks(uint16_t op) {
     return (op >= 156 && op <= 163) || (op >= 180 && op <= 191) ||        // NaN / Inf tests, float comparisons
            op == 109 || op == 110 || op == 115 || op == 116 || op == 124 ||  // to integer, FConvert, Quantize, bitcast
@@ -84,7 +88,7 @@ bool operands_are_sinks(uint16_t op) {
            (op >= 86 && op <= 107) ||                                        // image instructions
            (op >= 227 && op <= 242) ||                                       // atomics
            op == 140 || op == 141 ||                                         // FRem, FMod (see glsl_operands_are_sinks)
-           op == kOpFunctionCall || op == 60;                                // calls, OpImageTexelPointer
+           op == 60;                                                         // OpImageTexelPointer
 }
 
 // GLSL.std.450 instructions with pointer, integer or interpolation operands: every operand stays full.
@@ -148,7 +152,15 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
     std::vector<uint32_t> builtin_kind(bound, ~0u);
     std::vector<uint8_t> wide(bound, 0);     // forward rule: may hold a value fp16 does not (see RelaxStats)
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> fn_params;  // function id -> its parameters, in order
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> fn_returns;  // function id -> its OpReturnValue operands
+    struct CallSite {  // one OpFunctionCall: result 0 when the callee returns void
+        uint32_t result = 0, callee = 0, at = 0;  // at: index of the call in insts
+        std::vector<uint32_t> args;
+    };
+    std::vector<CallSite> call_sites;
+    std::vector<uint8_t> is_void_type(bound, 0);
     uint32_t glsl_set = 0;
+    uint32_t cur_fn = 0;
     size_t insert_at = 0;
     bool in_fn = false;
     for (size_t i = 5; i < words.size();) {
@@ -168,6 +180,8 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
             bool eq = max_len >= sizeof(kGlsl);
             for (size_t k = 0; eq && k < sizeof(kGlsl); ++k) eq = name[k] == kGlsl[k];
             if (eq && id_ok(w(1))) glsl_set = w(1);
+        } else if (op == kOpTypeVoid && wc >= 2 && id_ok(w(1))) {
+            is_void_type[w(1)] = 1;
         } else if (op == kOpTypeFloat && wc >= 3 && w(2) == 32 && id_ok(w(1))) {
             f32[w(1)] = 1;
         } else if (op == kOpTypeVector && wc >= 4 && id_ok(w(1)) && id_ok(w(2)) && f32[w(2)]) {
@@ -187,9 +201,33 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
                 if (id_ok(w(k)) && wide[w(k)]) wide[w(2)] = 1;
             }
         } else if (op == kOpFunction && wc >= 3) {
+            cur_fn = w(2);
             fn_params.push_back({w(2), {}});
+            fn_returns.push_back({w(2), {}});
         } else if (op == kOpFunctionParameter && wc >= 3 && id_ok(w(2)) && !fn_params.empty()) {
             fn_params.back().second.push_back(w(2));
+        } else if (op == kOpReturnValue && wc >= 2 && cur_fn != 0 && !fn_returns.empty()) {
+            fn_returns.back().second.push_back(w(1));
+        } else if (op == kOpFunctionCall && wc >= 3 && id_ok(w(1))) {
+            // A void callee has no result id: [type=void, fn, args...]; otherwise [type, result, fn, args...].
+            // (No `continue` here: the loop advances i below, and skipping it would hang on a malformed call.)
+            CallSite cs;
+            cs.at = static_cast<uint32_t>(idx);
+            bool decoded = false;
+            if (is_void_type[w(1)]) {
+                if (id_ok(w(2))) {
+                    cs.result = 0;
+                    cs.callee = w(2);
+                    for (uint32_t k = 3; k < wc; ++k) cs.args.push_back(w(k));
+                    decoded = true;
+                }
+            } else if (wc >= 4 && id_ok(w(2)) && id_ok(w(3))) {
+                cs.result = w(2);
+                cs.callee = w(3);
+                for (uint32_t k = 4; k < wc; ++k) cs.args.push_back(w(k));
+                decoded = true;
+            }
+            if (decoded) call_sites.push_back(std::move(cs));
         }
         if (in_fn && has_type_and_result(op) && wc >= 3 && id_ok(w(2))) {
             def[w(2)] = idx;
@@ -198,12 +236,26 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
                 if (wc >= 4 && id_ok(w(3))) root[w(2)] = root[w(3)];
             }
         }
-        if (op == kOpFunctionEnd) in_fn = false;
+        if (op == kOpFunctionEnd) {
+            in_fn = false;
+            cur_fn = 0;
+        }
         i += wc;
     }
     if (insert_at == 0) return false;
 
     // Backward taint: ids that must stay full precision.
+    // Interprocedural (0.1.303): a function parameter stays full only when it reaches a sink inside its callee, and
+    // a call result only when the callee's return value does. Before this, every call argument and every return value
+    // was marked full unconditionally, which tainted the whole colour computation of any shader built from helper
+    // functions (e.g. fs:9b1f8c8f6980: 0 of 268 fp16 in the 0.1.302 run, only 9 of them kept by value range).
+    // param id -> (function, parameter index); ~0u index = not a parameter.
+    std::vector<std::pair<uint32_t, uint32_t>> param_loc(bound, {0, ~0u});
+    for (const auto& [fn, params] : fn_params) {
+        for (uint32_t k = 0; k < params.size(); ++k) {
+            if (params[k] < bound) param_loc[params[k]] = {fn, k};
+        }
+    }
     std::vector<uint8_t> full(bound, 0), var_full(bound, 0);
     std::vector<uint32_t> work;
     auto mark = [&](uint32_t id) {
@@ -254,12 +306,14 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
             break;
         case kOpBranchConditional:
         case kOpSwitch:
-        case kOpReturnValue:
+            // A return value is NOT seeded here: since 0.1.303 it stays full only when a caller uses the call
+            // result where full precision matters (worklist below, call result -> callee returns).
             if (in.wc > 1) mark(iw[1]);
             break;
         case kOpFunction:
         case kOpFunctionEnd:
         case kOpLabel:
+        case kOpReturnValue:  // handled by the worklist (call result -> callee returns), never seeded
         case 246: case 247: case 249: case 252: case 253: case 255:  // merges, branch, kill, return, unreachable
         case 256: case 257: case 8: case 317:                          // lifetime, line
         case 4416: case 5380:                                          // terminate, demote
@@ -278,6 +332,15 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
     while (!work.empty()) {
         const uint32_t id = work.back();
         work.pop_back();
+        // A parameter that must stay full: the matching argument at every call site stays full. (The parameter's
+        // own definition, OpFunctionParameter, has no operands, so the generic propagation below marks nothing
+        // for it; this is the edge that carries the taint across the call.)
+        if (id < bound && param_loc[id].second != ~0u) {
+            const auto [fn, idx] = param_loc[id];
+            for (const auto& cs : call_sites) {
+                if (cs.callee == fn && idx < cs.args.size()) mark(cs.args[idx]);
+            }
+        }
         const int32_t d = def[id];
         if (d < 0) continue;  // global (constant, variable, parameter of nothing) or no definition
         const Inst& in = insts[static_cast<size_t>(d)];
@@ -285,6 +348,20 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
             const uint32_t ptr = words[in.at + 3];
             mark(ptr);
             if (ptr < bound) mark_var(root[ptr]);
+            continue;
+        }
+        if (in.op == kOpFunctionCall) {
+            // A call result that must stay full: what the callee returns stays full. The call's arguments do NOT
+            // follow from this edge; they follow from the parameters, above. (A void call has no result id, so
+            // no marked id ever has a void call as its definition.)
+            for (const auto& cs : call_sites) {
+                if (cs.result != id) continue;
+                for (const auto& [fn, rets] : fn_returns) {
+                    if (fn != cs.callee) continue;
+                    for (uint32_t r : rets) mark(r);
+                }
+                break;
+            }
             continue;
         }
         mark_words(in, in.op == kOpExtInst ? 5 : 3);
@@ -297,8 +374,17 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
     // too, through Function / Private variables, function parameters and return values. Not followed: image
     // results (a texel is data, not the coordinate it was read at), the condition of OpSelect, pointers (followed
     // through what is stored in the variable), and fract / normalize, whose results lie in [0, 1] whatever their
-    // operand (they themselves stay 32-bit). Repeated until nothing changes: loops load before the store.
+    // operand (they themselves stay 32-bit). FClamp / NClamp with in-range bounds is a narrowing point too: the
+    // result lies between the bounds whatever the value operand holds, so only a bound can make it wide (a constant
+    // bound is wide exactly when it is out of fp16 range; a computed bound is wide when its value may be). The
+    // decoration converts the operands to fp16 first, but a wide value clamps to the same bound either way (a huge
+    // value becomes inf and clamps to the bound; a subnormal becomes 0, within 2^-14 of the fp32 result).
     std::vector<uint8_t> var_wide(bound, 0), ret_wide(bound, 0);
+    // Instruction index -> call site (forward rule below needs the decoded call, void or not).
+    std::vector<int32_t> call_site_of(insts.size(), -1);
+    for (size_t k = 0; k < call_sites.size(); ++k) {
+        if (call_sites[k].at < call_site_of.size()) call_site_of[call_sites[k].at] = static_cast<int32_t>(k);
+    }
     for (bool changed = true; changed;) {
         changed = false;
         auto set = [&](uint32_t id) {
@@ -322,7 +408,8 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         };
         auto root_of = [&](uint32_t ptr) { return ptr < bound ? root[ptr] : 0u; };
         uint32_t cur_fn = 0;
-        for (const Inst& in : insts) {
+        for (size_t ii = 0; ii < insts.size(); ++ii) {
+            const Inst& in = insts[ii];
             if (!in.in_fn) continue;
             const uint32_t* iw = &words[in.at];
             switch (in.op) {
@@ -368,24 +455,40 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
                 break;
             case kOpFunctionParameter:  // set by the calls below
                 break;
-            case kOpFunctionCall:
-                if (in.wc >= 4) {
-                    const uint32_t callee = iw[3];
-                    for (const auto& [fn, params] : fn_params) {
-                        if (fn != callee) continue;
-                        for (uint32_t k = 4; k < in.wc && k - 4 < params.size(); ++k) {
-                            if (is_wide(iw[k])) set(params[k - 4]);
-                        }
-                    }
-                    w = any_wide(in, 4) || (callee < bound && ret_wide[callee]);
+            case kOpFunctionCall: {
+                // Decoded call (void or not): a wide argument makes the matching parameter wide, and a wide
+                // argument or a wide return value makes the result wide. The old code read iw[3] as the callee
+                // and the arguments from 4, which is wrong for void calls (there the callee is iw[2] and the
+                // arguments start at 3): a wide first argument of a void call never marked its parameter.
+                const int32_t csi = ii < call_site_of.size() ? call_site_of[ii] : -1;
+                if (csi < 0) {
+                    w = any_wide(in, 3);  // undecodable call: conservative
+                    break;
                 }
+                const CallSite& cs = call_sites[static_cast<size_t>(csi)];
+                for (uint32_t k = 0; k < cs.args.size(); ++k) {
+                    if (!is_wide(cs.args[k])) continue;
+                    for (const auto& [fn, params] : fn_params) {
+                        if (fn == cs.callee && k < params.size()) set(params[k]);
+                    }
+                }
+                w = false;
+                for (uint32_t a : cs.args) w = w || is_wide(a);
+                w = w || (cs.callee < bound && ret_wide[cs.callee]);
                 break;
+            }
             case kOpSelect:
                 w = any_wide(in, 4);
                 break;
             case kOpExtInst:
-                w = in.wc >= 5 && !(iw[3] == glsl_set && (iw[4] == kGlslFract || iw[4] == kGlslNormalize)) &&
-                    any_wide(in, 5);
+                if (in.wc >= 8 && iw[3] == glsl_set && (iw[4] == kGlslFClamp || iw[4] == kGlslNClamp)) {
+                    // Narrowing point (see the forward-rule comment): only the bounds can make the result wide.
+                    w = is_wide(iw[6]) || is_wide(iw[7]);
+                } else {
+                    w = in.wc >= 5 &&
+                        !(iw[3] == glsl_set && (iw[4] == kGlslFract || iw[4] == kGlslNormalize)) &&
+                        any_wide(in, 5);
+                }
                 break;
             default:
                 w = !is_image_result(in.op) && !is_pointer_op(in.op) && any_wide(in, 3);
@@ -399,7 +502,7 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
     // nir_lower_mediump_vars lowers cross-block temporary variables to fp16 instead of inserting f16<->f32 conversions
     // on every OpStore/OpLoad).
     std::vector<uint32_t> deco;
-    uint32_t candidates = 0, kept_range = 0;
+    uint32_t candidates = 0, kept_range = 0, kept_sink = 0;
     for (const Inst& in : insts) {
         if (in.wc < 4) continue;
         const uint32_t* iw = &words[in.at];
@@ -419,16 +522,24 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
                                (in.op == kOpExtInst && in.wc >= 5 && iw[3] == glsl_set && glsl_relaxable(iw[4]));
         if (!relaxable) continue;
         ++candidates;
-        if (full[id]) continue;
+        if (full[id]) {
+            ++kept_sink;  // the result can reach a coordinate, address, comparison, depth or store
+            continue;
+        }
         if (wide[id]) {
             ++kept_range;
             continue;
         }
         // The decoration converts the operands to 16 bits, so one that fp16 does not hold keeps the instruction
         // 32-bit even when its result is in range whatever the operand (normalize; until 2026-12-03 such an
-        // instruction was relaxed).
+        // instruction was relaxed). A clamp with in-range bounds is the exception (see the forward rule): the value
+        // operand may be wide, the result still lies between the bounds.
+        const bool clamp_narrow = in.op == kOpExtInst && in.wc >= 8 && iw[3] == glsl_set &&
+                                  (iw[4] == kGlslFClamp || iw[4] == kGlslNClamp) &&
+                                  !(iw[6] < bound && wide[iw[6]]) && !(iw[7] < bound && wide[iw[7]]);
         bool wide_operand = false;
         for (uint32_t k = in.op == kOpExtInst ? 5 : 3; k < in.wc && !wide_operand; ++k) {
+            if (clamp_narrow && k == 5) continue;  // the value operand of a narrowing clamp
             wide_operand = iw[k] < bound && wide[iw[k]];
         }
         if (wide_operand) {
@@ -443,6 +554,7 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         stats->candidates = candidates;
         stats->relaxed = static_cast<uint32_t>(deco.size() / 3);
         stats->kept_range = kept_range;
+        stats->kept_sink = kept_sink;
     }
     if (deco.empty()) return true;
     words.insert(words.begin() + static_cast<std::ptrdiff_t>(insert_at), deco.begin(), deco.end());
@@ -495,13 +607,18 @@ void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& sp
     const uint64_t n = g_relax_modules.fetch_add(1, std::memory_order_relaxed) + 1;
     const uint64_t cand = g_relax_candidates.fetch_add(st.candidates, std::memory_order_relaxed) + st.candidates;
     const uint64_t done = g_relax_done.fetch_add(st.relaxed, std::memory_order_relaxed) + st.relaxed;
-    if (listed || n <= 64 || n % 256 == 0) {
-        CYP_LOGI(kTag, "RelaxedPrecision %s (%s): %u of %u float operations fp16 (%u kept 32-bit by value range) | "
-                 "totals: %llu shaders, %llu of %llu",
-                 tag.c_str(), fn.name.c_str(), st.relaxed, st.candidates, st.kept_range,
+    // A shader that relaxes nothing is always worth one line: it names the shaders the pass cannot help, and the
+    // split (value range vs sink use) says which rule keeps them 32-bit. The first 64 and every 256th are logged
+    // as before, so a shader with relaxed > 0 still appears early in the run.
+    if (listed || n <= 64 || n % 256 == 0 || (st.candidates > 0 && st.relaxed == 0)) {
+        CYP_LOGI(kTag, "RelaxedPrecision %s (%s): %u of %u float operations fp16 (%u kept 32-bit by value range, "
+                 "%u kept 32-bit by sink use) | totals: %llu shaders, %llu of %llu",
+                 tag.c_str(), fn.name.c_str(), st.relaxed, st.candidates, st.kept_range, st.kept_sink,
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(done), static_cast<unsigned long long>(cand));
     }
 }
+
+bool relaxed_precision_enabled() { return g_relax_on.load(std::memory_order_acquire); }
 
 }  // namespace cyport::gfx::metal

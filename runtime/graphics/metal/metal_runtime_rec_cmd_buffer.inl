@@ -73,6 +73,9 @@ void* queue_command_buffer(CypMTLCommandQueue*, objc::SEL) {
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         vkBeginCommandBuffer(cb->cmd, &bi);
+        bcn::invalidate_cmd(cb->cmd);  // a recycled handle (spare) must not inherit a stale BC decode bind
+        bcn::scratch_begin(cb);        // 0.1.307: a recycled command-buffer address must not inherit a dead
+                                       // object's accumulated scratch offset; the arena is per-recording now
         cb->raster_owner = nullptr;
         cb->graphics_desc_bound = false;
         cb->compute_desc_bound = false;
@@ -83,6 +86,8 @@ void* queue_command_buffer(CypMTLCommandQueue*, objc::SEL) {
         cb->xfer_n = 0;
         cb->upload_image = VK_NULL_HANDLE;
         cb->upload_n = 0;
+        compute_dirty_clear_locked(cb);  // 0.1.303 TBDR: a fresh VkCommandBuffer has no pending writes
+        cb_invalidate_vp_sc_locked(cb);  // 0.1.303 TBDR: a fresh VkCommandBuffer has no dynamic state yet
         // Metal tracks hazards across command buffers of a queue (and encodeWaitForEvent orders them);
         // Vulkan submissions on one queue may overlap. Order everything earlier before this buffer.
         {

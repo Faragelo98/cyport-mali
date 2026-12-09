@@ -33,7 +33,9 @@ struct RunnerConfig {
     // game then compiles what it needs on its render thread).
     bool pso_warmup = true;
     // Launcher switch: GPU profiling, driver shader statistics, ir3 dumps (MetalDebugOptions::perf_diagnostics).
-    bool perf_diagnostics = true;
+    // Default off since 0.1.303: normal play must not pay for the Flash probe, per-frame timestamp queries or
+    // call accounting; the launcher Debug tab turns it on (EXTRA_PERF_DIAG is gated on dbg there).
+    bool perf_diagnostics = false;
     // Launcher switch (Debug tab): forensic GPU breadcrumbs for DEVICE_LOST hunting, every run while it is on
     // (MetalDebugOptions::gpu_breadcrumbs). It replaced the marker file cyport_gpu_breadcrumbs.
     bool gpu_breadcrumbs = false;
@@ -45,6 +47,10 @@ struct RunnerConfig {
     uint32_t fg_flow_percent = 50;   // LSFG: resolution of the motion field, 25..100
     bool fg_performance = true;      // LSFG's performance chain (false = quality)
     float display_hz = 60.0f;
+    // Custom Vulkan driver (launcher "Vulkan driver" setting): the driver package's directory +
+    // HAL file name. Empty vk_driver_lib = the system driver. Passed to VkContext before init().
+    std::string vk_driver_dir;
+    std::string vk_driver_lib;
     // A/B switches of the runtime audit, phase 2 (launcher debug mode, "Runtime A/B"; docs/runtime-audit.md). Bits
     // match CyPortJni.AB_* / EXP_* in the launcher. kAb*: a set bit brings back the old code path of one change.
     static constexpr uint32_t kAbLegacyRecordingLock = 1u;     // MetalDebugOptions::legacy_recording_lock

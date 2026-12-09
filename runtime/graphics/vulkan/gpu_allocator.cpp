@@ -701,6 +701,13 @@ void GpuAllocator::tick(bool trim_all) {
             }
         }
     }
+    // Heap slabs (0.1.303): top up ahead of demand, free slabs that stayed empty, on trim free them all.
+    // Runs on cyp-gpu-reserve, after the pools, holding no pool lock.
+    if (trim_all) {
+        ctx_.drain_heap_slabs();
+    } else {
+        ctx_.heap_slabs_tick();
+    }
 }
 
 GpuAllocator::Stats GpuAllocator::take_window() {

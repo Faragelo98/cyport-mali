@@ -553,11 +553,15 @@ void stall_sampler_main() {
     int startup_dumps = 0;
     bool in_stall = false;
     int64_t stall_from = 0;  // last_present_ns when the stall was detected
+    uint64_t poll_ticks = 0;  // 250 ms per tick: the device-fault poll below runs every 4th tick (1 Hz)
     const int64_t start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
                                  .count();
     while (dumps < kMaxStallDumps || in_stall) {
         usleep(250 * 1000);
+        // Mali per-draw records: poll the driver for new VK_EXT_device_fault addresses (1 Hz). No-op unless the
+        // records are on; it stops with this thread after kMaxStallDumps stalls (the thread's own budget).
+        if ((++poll_ticks % 4) == 0) gfx::metal::poll_device_fault_records();
         gfx::metal::MetalPerfStats ps;
         gfx::metal::get_perf_stats(ps);
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -577,6 +581,8 @@ void stall_sampler_main() {
             stall_from = ps.last_present_ns;
             ++dumps;
             dump_all_thread_stacks(static_cast<double>(gap) * 1e-9, ps.total_frames, ps.compiling_pipeline);
+            // Mali per-draw records: the work in flight when the GPU stuck (no-op unless the records are on).
+            gfx::metal::dump_fault_draw_records("frame stall");
         } else if (in_stall && ps.last_present_ns != stall_from) {
             in_stall = false;
             CYP_LOGW(kTag, "Frame stall ended: %.2f s between frames %llu and %llu",
@@ -1631,9 +1637,15 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     // Thread policy matrix (docs/runtime-audit.md D4, D2, V2): logged by the darwin layer ("Thread policy" line) and by
     // ADPF ("ADPF (P1): ... measure").
     darwin::set_runtime_thread_policy(!bit(RunnerConfig::kAbLegacyRuntimeThreads));
-    darwin::set_big_core_affinity(bit(RunnerConfig::kExpBigCoreAffinity));
-    // Staged sched_yield on by default for Mali / Dimensity 9400+: avoids ~1,000 sched_yield syscalls/s during spin waits.
-    darwin::set_staged_yield(true);
+    // 0.1.303: big-core affinity is ON by default for Mali / Dimensity 9400+ (the mechanism binds only QoS
+    // USER_INTERACTIVE/USER_INITIATED threads plus the runtime's own frame threads; GCD workers are unbound
+    // again by reset_inherited_affinity). This overrides the launcher toggle: there is no opt-out yet, and a
+    // mis-affinitied thread can starve a little core — see the 0.1.303 report.
+    darwin::set_big_core_affinity(true);
+    // Staged sched_yield follows its launcher toggle (0.1.302 hardcoded this on while the log line reported the
+    // flag bit, so the line said "off" while the behaviour was STAGED). First run with launcher flags 0x0 now
+    // turns staged yield OFF: to keep 0.1.302 behaviour the launcher needs the 0x2000 bit set ("Staged sched_yield").
+    darwin::set_staged_yield(bit(RunnerConfig::kExpStagedYield));
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
     gfx::vk::perf_hint::set_legacy_measure(bit(RunnerConfig::kAbLegacyAdpfMeasure));
     audio::set_legacy_spatial_output(bit(RunnerConfig::kAbLegacySpatialAudio));  // O2
@@ -1664,9 +1676,14 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              old_new(RunnerConfig::kAbLegacyRuntimeThreads), old_new(RunnerConfig::kAbLegacySpatialAudio),
              old_new(RunnerConfig::kAbLegacyVkDispatch), old_new(RunnerConfig::kAbLegacyPrivateMapped),
              old_new(RunnerConfig::kAbLegacyAllocation), old_new(RunnerConfig::kAbLegacyModuleIds),
-             on_off(RunnerConfig::kExpBigCoreAffinity),
+             "ON (0.1.303 default; launcher toggle overridden, no opt-out yet)",
              on_off(RunnerConfig::kExpStagedYield),
              on_off(RunnerConfig::kExpNoRobustImage), on_off(RunnerConfig::kExpRam8Gb), cpu_text);
+    // The four setters above no longer log the policy line themselves (they used to fire it on the first call,
+    // before the other switches were set, so the 0.1.302 line said "plain" while the behaviour was STAGED):
+    // one line now, with every switch applied. apply_runtime_thread_policy() still logs it too, for paths where
+    // this function never ran.
+    darwin::log_thread_policy_once();
 }
 
 // Options of the Metal layer: shader dump folder, launcher switches, A/B switches, markers, the RelaxedPrecision
@@ -1685,6 +1702,9 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     apply_ab_switches(cfg, mdo);
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
+    mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
+    mdo.mali_dispatch_records = m.mali_dispatch_records;  // ARM Mali only, 0.1.306 (same gate as draw records)
+    mdo.mali_image_ranges = m.mali_image_ranges;  // ARM Mali only, 0.1.306 (VkContext, before init_vulkan)
     CYP_LOGI(kTag, "GPU breadcrumbs: %s", cfg.gpu_breadcrumbs ? "forensic, every run (launcher Debug switch; slower)"
                                           : m.breadcrumbs_next_run
                                               ? "forensic, this run only (the previous run lost the GPU device; slower)"
@@ -1694,8 +1714,38 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.gbuffer_null_vs = m.gbuffer_null_vs;
     mdo.heap_placement = m.heap_placement;
     mdo.heap_aliasing = m.heap_aliasing;
+    // MTLHeap placement (docs/optimization-audit-4.md P6): the 0.1.287 intent was placement as the default below
+    // 10 GiB of game memory, but configure_metal never wired it — the marker file alone decided, so a phone with
+    // no marker ran with placement off ("placement off, 0 automatic heaps") while low-memory mode was on. The
+    // default is applied here, placement only:
+    //  - placement on: heap resources share the heap's blocks instead of one VkDeviceMemory each;
+    //  - aliasing stays as the marker says (default off): a new resource is never placed over a live aliasable
+    //    one, so the 0.1.177/0.1.178 garbage cannot come back that way (the game keeps using resources it made
+    //    aliasable). The word "alias" in the marker still opts into it; the word "off" opts out of placement
+    //    entirely, even in low-memory mode.
+    //  - 16 MiB blocks (heap_small_blocks, the low-memory default) instead of 32.
+    // The other half of the 0.1.177 risk — reused memory that was not zeroed — is closed in heapmem itself: a
+    // freed image range is zeroed in the init batch before it can be placed again, like the texture pool
+    // (buffers are zeroed at creation in new_mtl_buffer instead).
+    bool heap_low_default = false;
+    if (!m.heap_placement_off) {
+        const membudget::Budget hb = membudget::compute();
+        heap_low_default = hb.low_memory_mode;
+        if (heap_low_default) {
+            mdo.heap_placement = true;
+            mdo.heap_small_blocks = true;
+        }
+    }
+    CYP_LOGI(kTag, "MTLHeap placement: %s (%s), makeAliasable %s, %s blocks",
+             mdo.heap_placement ? "on" : "off",
+             m.heap_placement_off ? "marker cyport_heap_placement says \"off\""
+             : m.heap_placement ? "marker cyport_heap_placement"
+             : heap_low_default ? "low-memory default (game memory below 10 GiB)"
+                                : "off by default (not low-memory, no marker)",
+             mdo.heap_aliasing ? "gives memory back to the heap" : "keeps memory (aliasing off)",
+             mdo.heap_small_blocks ? "16 MiB" : "32 MiB");
     // Keep GpuAllocator (with whole-block BDA mapping, 64 KiB BDA guard tails, and RetireTicket deferred freeing) for
-    // MTLHeap resources on Mali unless cyport_heap_placement explicitly opts in.
+    // MTLHeap resources on Mali unless heap placement is on (marker or the low-memory default above).
     mdo.texture_pool = m.texture_pool;
     mdo.shader_modules_on_disk = m.shader_modules_on_disk;
     mdo.async_render_pso = m.async_render_pso;
@@ -1712,13 +1762,25 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     }
     mdo.depth_clamp = m.depth_clamp;
     mdo.force_shader_quirks = m.shader_quirks;
+    // Lossy BC -> ASTC transcode (0.1.308): markers -> MetalDebugOptions; the disk cache lives in the app's
+    // own data dir (<data_dir>/astc_cache), never the game folder.
+    mdo.astc_transcode = m.astc_transcode;
+    mdo.astc_bc1 = m.astc_bc1;
+    mdo.astc_bc2 = m.astc_bc2;
+    mdo.astc_bc3 = m.astc_bc3;
+    mdo.astc_bc7 = m.astc_bc7;
+    mdo.astc_cache_dir = cfg.data_dir + "/astc_cache";
     gfx::metal::set_relaxed_precision(m.relaxed_precision, m.relaxed_shaders.c_str());
     CYP_LOGI("CYP_RUN", "MetalFX Frame Interpolation is reported as supported; the generator is a launcher / in-game "
              "setting (\"Game frame generation\" lines), every generator interpolates");
 
     // SPIR-V modules and the VkPipelineCache share one versioned folder
     // (<data_dir>/shader_cache/v<kShaderCacheVersion>/); see metal_shaders.hpp.
-    const std::string cache_dir = gfx::metal::init_shader_disk_cache(cfg.data_dir + "/shader_cache", "system");
+    // GPU-fault entries count only on the driver they were recorded on (init_shader_disk_cache):
+    // a shader stubbed after faults on Arm's driver must run for real again under a custom
+    // driver, and vice versa. The tag is the driver label, from the launcher's choice.
+    const std::string driver_tag = cfg.vk_driver_lib.empty() ? "system" : "custom:" + cfg.vk_driver_lib;
+    const std::string cache_dir = gfx::metal::init_shader_disk_cache(cfg.data_dir + "/shader_cache", driver_tag);
     if (!cache_dir.empty()) {
         mdo.pipeline_cache_path = cache_dir + "/vk_pipeline_cache.bin";
     }
@@ -1728,11 +1790,32 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     gfx::metal::set_debug_options(mdo);
 }
 
-void configure_driver(const MarkerSettings& m) {
+// The Vulkan driver and what it reads when it loads. Before the driver library is loaded:
+// Mesa reads MESA_LOG on its first message, so a custom (Mesa) driver gets its own log file
+// next to the runtime log; the system Arm driver is not Mesa and ignores both variables.
+// Returns the driver config VkContext::init loads (empty lib = the system driver).
+gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSettings& m) {
     if (!m.vk_validation.empty()) {
         ::setenv("CYPORT_VK_VALIDATION", m.vk_validation.c_str(), 1);  // read by VkContext::create_instance
     }
-    CYP_LOGI(kTag, "Vulkan driver: system (Arm Mali)");
+    gfx::vk::VkDriverConfig vk_driver;
+    vk_driver.driver_dir = cfg.vk_driver_dir;
+    vk_driver.driver_lib = cfg.vk_driver_lib;
+    if (!vk_driver.driver_lib.empty()) {
+        ::setenv("MESA_LOG", "file", 1);  // file only: not into logcat as well
+        if (!cfg.log_file_path.empty()) {
+            std::string mesa_log = cfg.log_file_path;
+            const size_t slash = mesa_log.rfind('/');
+            if (slash != std::string::npos) mesa_log.resize(slash + 1);
+            mesa_log += "mesa-driver.log";
+            ::setenv("MESA_LOG_FILE", mesa_log.c_str(), 1);
+            CYP_LOGI(kTag, "Mesa driver log: %s", mesa_log.c_str());
+        }
+    }
+    CYP_LOGI(kTag, "Vulkan driver: %s", vk_driver.driver_lib.empty()
+                                            ? "system (Arm Mali)"
+                                            : (vk_driver.driver_dir + "/" + vk_driver.driver_lib).c_str());
+    return vk_driver;
 }
 
 // Frame generation: values first (the present path reads them), then the library (LSFG's shader translation starts
@@ -1747,10 +1830,12 @@ void configure_frame_generation(const RunnerConfig& cfg) {
 }
 
 // Creates the Vulkan device and the swapchain on the window.
-bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, gfx::vk::VkContext& vk_ctx) {
-    // Ray tracing: requested from every driver (0.1.199, user's decision): no self-test, no driver exclusions. The
-    // device gets ray query wherever the driver exposes the extensions and features (VkContext::init logs "Ray query:
-    // ... enabled="), and whether the game traces is its own graphics setting, left to the player. Known risk: Turnip
+bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk::VkDriverConfig& vk_driver,
+                 gfx::vk::VkContext& vk_ctx) {
+    // Ray tracing: requested from every driver (0.1.199, user's decision): no self-test. The device gets ray query
+    // wherever the driver exposes the extensions and features (VkContext::init logs "Ray query: ... enabled="), and
+    // whether the game traces is its own graphics setting, left to the player — except on Mali, where the
+    // cyport_mali_rt marker is required (VkContext's Mali gate, upstream 0.1.298). Known risk: Turnip
     // v27.0.0-20261123-A8xx hangs in its sort when the game builds large structures (measured 2026-11-25,
     // docs/workarounds.md item 23).
     const bool ray_query_requested = false;
@@ -1758,6 +1843,13 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, gfx::vk::VkCo
     // Two or three presents per game frame, each image held until the display took it.
     if (gfx::framegen::armed()) vk_ctx.set_extra_swapchain_images(2);
     vk_ctx.set_ray_query_requested(ray_query_requested);
+    vk_ctx.set_mali_ray_query(m.mali_rt);  // cyport_mali_rt marker: opt-in to ray queries on Mali
+    // 0.1.306: image GPU address reporting (VK_EXT_device_address_binding_report) only in forensic runs and
+    // only when the cyport_no_mali_image_ranges marker does not turn it off. The device is created with it here;
+    // the Metal side reads the registry only while the dispatch records are on.
+    vk_ctx.set_address_binding_report_requested((cfg.gpu_breadcrumbs || m.breadcrumbs_next_run) &&
+                                                m.mali_image_ranges);
+    vk_ctx.set_driver_config(vk_driver);   // launcher "Vulkan driver" setting; before init()
     vk_ctx.set_prerotate(m.prerotate);
     vk_ctx.set_present_unlocked(gfx::metal::present_unlocked_requested());  // in-game setting, sent before the start
     // docs/runtime-audit.md M1/M3: buffers and images in the GPU allocator's blocks (A/B bit: own allocations + P10).
@@ -1997,7 +2089,7 @@ int run_cp2077(const RunnerConfig& cfg) {
         }
     }
     configure_metal(cfg, markers);
-    configure_driver(markers);
+    gfx::vk::VkDriverConfig vk_driver = configure_driver(cfg, markers);
     configure_frame_generation(cfg);
 
     // The game's world: the Vulkan context the Metal runtime draws with, the loaded images, their stubs and the
@@ -2014,7 +2106,7 @@ int run_cp2077(const RunnerConfig& cfg) {
     };
     auto world = std::make_unique<GameWorld>();
     gfx::vk::VkContext& vk_ctx = world->vk_ctx;
-    if (!init_vulkan(cfg, markers, vk_ctx)) return 1;
+    if (!init_vulkan(cfg, markers, vk_driver, vk_ctx)) return 1;
 
     TrampolinePool& trampolines = world->trampolines;
     loader::SymbolResolver& resolver = world->resolver;

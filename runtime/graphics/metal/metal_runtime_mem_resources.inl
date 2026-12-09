@@ -338,8 +338,9 @@ void reap_released_resources() CYP_EXCLUDES(g_init_mtx, g_submit_mtx) {
             }
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.image));  // before the handle can be reused
             const texmem::Placed pooled = texmem::take(heapmem::handle_of(d.image));
+            pending_tex_zero_cancel(d.image);  // its creation fill is moot; the range's next owner registers its own
             g_vk->destroy_image(gone);
-            heapmem::give_back(placed);
+            heapmem::give_back(placed, d.ticket);  // its ticket proved the GPU is done: the range retires at once
             texmem::give_back_zeroed(pooled);  // zeroed in the init batch before anything can reuse it
             g_stat_freed_images.fetch_add(1, std::memory_order_relaxed);
         }
@@ -349,7 +350,7 @@ void reap_released_resources() CYP_EXCLUDES(g_init_mtx, g_submit_mtx) {
             g_stat_freed_buffer_bytes.fetch_add(d.buf.size, std::memory_order_relaxed);
             heapmem::Placed placed = heapmem::take(heapmem::handle_of(d.buf.buffer));
             g_vk->destroy_buffer(d.buf);
-            heapmem::give_back(placed);
+            heapmem::give_back(placed, d.ticket);
             g_stat_freed_buffers.fetch_add(1, std::memory_order_relaxed);
         }
     }
@@ -438,6 +439,8 @@ void vk_format_block_info(VkFormat fmt, uint32_t& out_block_bytes, uint32_t& out
         case VK_FORMAT_BC5_UNORM_BLOCK: case VK_FORMAT_BC5_SNORM_BLOCK:
         case VK_FORMAT_BC6H_UFLOAT_BLOCK: case VK_FORMAT_BC6H_SFLOAT_BLOCK:
         case VK_FORMAT_BC7_UNORM_BLOCK: case VK_FORMAT_BC7_SRGB_BLOCK:
+        // 0.1.308: the ASTC formats transcoded BC textures are created in (4x4 blocks, 16 bytes/block).
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
             out_block_dim = 4; out_block_bytes = 16; return;
         default: {
             static std::atomic<uint32_t> s_warn{0};
@@ -903,6 +906,25 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
     }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkFormat vk_fmt = mtl_pixel_format_to_vk(desc->pixel_format);
+        // Lossy BC -> ASTC transcode (0.1.308): eligible textures are created in the ASTC 4x4 format of
+        // their Kind instead of the decoded RGBA format, so they stay compressed on the GPU. The uploads
+        // transcode into them (setup_register.inl); eligibility is decided here, once, so every later user
+        // of the image format sees the ASTC format. A texture the transcode rejects (or one created while
+        // the transcode is off) keeps the decoded format and the exact GPU decode path.
+        const VkFormat astc_fmt = bcn::transcode_format_for(desc->pixel_format, desc->usage, desc->texture_type,
+                                                            tex->mipmap_level_count);
+        if (astc_fmt != VK_FORMAT_UNDEFINED) {
+            static std::atomic<uint64_t> s_astc{0};
+            if (s_astc.fetch_add(1, std::memory_order_relaxed) <= 5) {
+                CYP_LOGI(kTag, "ASTC transcode: %s(%llu) %llux%llu x %llu mips created as VkFormat %d (was %d)",
+                         mtl_pixel_format_name(desc->pixel_format),
+                         static_cast<unsigned long long>(desc->pixel_format),
+                         static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
+                         static_cast<unsigned long long>(tex->mipmap_level_count), static_cast<int>(astc_fmt),
+                         static_cast<int>(vk_fmt));
+            }
+            vk_fmt = astc_fmt;
+        }
         bool is_depth = vk_format_is_depth(vk_fmt);
         VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         // Attachment usage wherever the format can be an attachment, whatever MTLTextureUsage says: Apple GPUs often
@@ -955,6 +977,13 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
         const bool srgb = unorm_fmt != vk_fmt && !is_depth;
         const VkFormat storage_fmt = srgb ? unorm_fmt : vk_fmt;
         // 0x2 ShaderWrite, 0x20 ShaderAtomic (image atomics also go through the storage descriptor).
+        // STORAGE_BIT is granted here at creation whenever the guest asks for it: the 0.1.301 AFBC storage
+        // deferral (create without STORAGE_BIT, migrate on first use) is REMOVED in 0.1.303 — its detector
+        // never fired, so FSR3's storage writes went to the bindless fallback and the drawable stayed black
+        // (0.1.301). A ShaderWrite-marked image therefore keeps STORAGE_BIT and the driver keeps it
+        // uncompressed (log_image_compression: usage 0x1f -> NONE); only images the guest does not mark
+        // ShaderWrite get AFBC. See metal_runtime_bcn.inl for the scratch decode that replaced the
+        // deferral for BC textures.
         bool want_storage = (desc->usage & 0x22) && !is_depth && tex->sample_count <= 1 &&
                             format_supports_storage(storage_fmt);
         VkImageCreateFlags img_flags = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
@@ -1038,13 +1067,26 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
                 std::lock_guard init_lock(g_init_mtx);
                 // A range of the GPU allocator may hold a destroyed resource's data: zeroed first, as fresh device
                 // memory is (P10 did the same on give-back; P6's garbage came from reused memory that was not).
-                // The image's transition out of UNDEFINED is recorded behind the init batch's barrier.
+                // The fill is not recorded here: it is deferred to the batch's recording (record_pending_zero_fills_locked)
+                // and dropped when replaceRegion copies covered every mip/layer first (pending_tex_zero_*). The image's
+                // transition out of UNDEFINED is recorded behind the init batch's barrier.
                 VkBuffer whole = VK_NULL_HANDLE;
                 VkDeviceSize zoff = 0, zsize = 0;
                 if (tex->vk_img.suballoc != 0 && g_vk->suballoc_range(tex->vk_img.suballoc, whole, zoff, zsize)) {
-                    vkCmdFillBuffer(init_cmd_locked(), whole, zoff, zsize, 0);
-                    g_stat_tex_gpu_zeroed.fetch_add(1, std::memory_order_relaxed);
-                    g_stat_tex_gpu_zeroed_bytes.fetch_add(zsize, std::memory_order_relaxed);
+                    pending_tex_zero_add_locked(tex->vk_img.image, whole, zoff, zsize, tex->vk_img.mip_levels,
+                                                tex->vk_img.array_layers, tex->vk_img.width, tex->vk_img.height,
+                                                tex->vk_img.depth);
+                } else if (heapmem::t_heap && heapmem::pending_zero_for(whole, zoff, zsize)) {
+                    // A heap-placed texture over a dirty range (a destroyed image's data, or a reused slab):
+                    // its zero is pending, not recorded yet — the fill is recorded by
+                    // record_pending_zero_fills_locked ahead of the image work, and dropped outright when
+                    // replaceRegion copies covered every mip/layer first (pending_tex_zero_*). Same rule as the
+                    // sub-allocated textures above: blit copies and render-target clears do NOT count (not
+                    // provably ordered), so those textures keep the fill. A range that was clean (fresh device
+                    // memory) registers nothing here and needs no fill.
+                    pending_tex_zero_add_locked(tex->vk_img.image, whole, zoff, zsize, tex->vk_img.mip_levels,
+                                                tex->vk_img.array_layers, tex->vk_img.width, tex->vk_img.height,
+                                                tex->vk_img.depth);
                 }
                 init_image_create_locked(tex->vk_img.image, bar_aspect, tex->vk_img.mip_levels,
                                          tex->vk_img.array_layers, home);
@@ -1145,6 +1187,13 @@ void* tex_new_view(CypMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
     objc::set_object_dtor(v, &mtl_texture_dtor);
     if (t && t->vk_img.image != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
         VkFormat vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
+        // Lossy BC -> ASTC transcode (0.1.308): a view of a transcoded texture names the BC format, but
+        // the image is ASTC — map the view's format to the image's ASTC format (the sRGB/UNORM twin
+        // comes from the view's own sRGB-ness), so the view is in the image's format list.
+        if (bcn::is_astc_format(t->vk_img.format)) {
+            const VkFormat astc = bcn::astc_format_for_mtl(v->mtl_pixel_format);
+            if (astc != VK_FORMAT_UNDEFINED) vk_fmt = astc;
+        }
         bool is_depth = vk_format_is_depth(vk_fmt);
         auto in_class = [&](VkFormat a, VkFormat b) {
             const std::vector<VkFormat> cls = vk::reinterpret_view_formats(a);

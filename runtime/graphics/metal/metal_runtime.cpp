@@ -1,5 +1,6 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
+#include "spirv_relaxed.hpp"
 
 #include <algorithm>
 #include <array>
@@ -62,6 +63,27 @@ extern "C" bool darwin_dispatch_data_get(void* data, const uint8_t** out_bytes, 
 extern "C" void darwin_thread_stats(uint64_t out[6]);
 
 namespace cyport::gfx::metal {
+
+
+namespace bcn {
+// BC decode batch API (metal_runtime_bcn.inl, included below): the init batch and the record paths use these
+// before the .inl is included, so they are forward-declared here like set_force below.
+void close_batch(VkCommandBuffer cmd);
+void note_external_bind(VkCommandBuffer cmd, VkPipeline pipe);
+void invalidate_cmd(VkCommandBuffer cmd);
+// BC decode scratch arenavoid invalidate_cmd(VkCommandBuffer cmd);
+// 0.1.308: lossy BC -> ASTC transcode (metal_runtime_bcn.inl, included below): image creation in
+// mem_resources.inl asks for a texture's ASTC format before the .inl is included. Plain integers only —
+// CypMTLTexture lives in the anonymous namespace below, so it cannot be named here.
+VkFormat transcode_format_for(uint64_t mtl_fmt, uint64_t usage, uint64_t texture_type, uint64_t mip_levels);
+// tex_new_view (mem_resources.inl) maps a view's BC format to its parent image's ASTC format.
+bool is_astc_format(VkFormat f);
+VkFormat astc_format_for_mtl(uint64_t mtl_fmt);
+// BC decode scratch arena (metal_runtime_bcn.inl, included below): reset at command-buffer begin and
+// release at command-buffer destruction; see the arena comment in metal_runtime_bcn.inl.
+void scratch_begin(void* cb);
+void scratch_erase(void* cb);
+}  // namespace bcn
 
 // Pixel format audit (defined next to the kMtlFormats table).
 void audit_format_use(uint64_t mtl_fmt, uint32_t use, const char* where);
@@ -326,16 +348,34 @@ void get_perf_stats(MetalPerfStats& out) {
     out.gpu_fault_stubs = gpu_fault_stub_count();
 }
 
+// Fault attribution (Mali per-draw / per-dispatch records, 0.1.305/0.1.306): the implementations live in the
+// anonymous namespace (metal_runtime_diag_gpu.inl); these are the runner-visible entry points (metal_api.hpp).
+// dump_recent_draws dumps both rings (draws + dispatches) under one shared budget.
+void dump_fault_draw_records(const char* reason) {
+    dump_recent_draws(reason);
+}
+void poll_device_fault_records() {
+    poll_device_fault_once();
+}
+
 namespace bcn {
 void set_force(bool on);  // metal_runtime_bcn.inl
+void set_astc_transcode(bool on, bool bc1, bool bc2, bool bc3, bool bc7);  // metal_runtime_bcn.inl
+void set_astc_cache_dir(const std::string& dir);  // metal_runtime_bcn.inl
 }
 
 void set_debug_options(const MetalDebugOptions& opts) {
     bcn::set_force(opts.bc_decode_force);
+    // 0.1.308: lossy BC -> ASTC transcode (kill switch + per-format switches + disk-cache dir).
+    bcn::set_astc_transcode(opts.astc_transcode, opts.astc_bc1, opts.astc_bc2, opts.astc_bc3, opts.astc_bc7);
+    if (!opts.astc_cache_dir.empty()) bcn::set_astc_cache_dir(opts.astc_cache_dir);
     {
         std::lock_guard lock(g_dump_mtx);
         g_debug_opts = opts;
         g_bc_forensic = opts.gpu_breadcrumbs;
+        g_mali_draw_records = opts.mali_draw_records;
+        g_mali_dispatch_records = opts.mali_dispatch_records;
+        g_mali_image_ranges = opts.mali_image_ranges;
         g_perf_diag = opts.perf_diagnostics;
         g_dump_dir_ready = false;
         g_dump_dir_failed = false;

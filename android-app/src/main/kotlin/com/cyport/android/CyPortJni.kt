@@ -37,6 +37,10 @@ object CyPortJni {
         abFlags: Int,
         // Forensic GPU breadcrumbs for DEVICE_LOST hunting, every run (Debug tab switch; slower).
         gpuBreadcrumbs: Boolean,
+        // Custom Vulkan driver: directory + HAL file name of an adrenotools-style package
+        // installed in the launcher ("Vulkan driver"); empty lib = the system driver.
+        vkDriverDir: String,
+        vkDriverLib: String,
     ): Int
 
     /**

@@ -21,6 +21,7 @@ object LogStorage {
     const val KEY_WIDESCREEN = "widescreen"           // 0.1.102-0.1.103 only; now in LiveSettings (read once from here)
     const val KEY_GAME_RAM_MB = "game_ram_mb"         // memory the game is told the machine has, MiB; 0 = real
     const val KEY_PSO_WARMUP = "pso_warmup"           // build missing PSOs before a normal launch
+    const val KEY_VK_DRIVER = "vk_driver_id"         // DriverStore id of the chosen custom Vulkan driver, "" = system
 
     const val DEFAULT_GAME_ROOT = "/sdcard/cyport-mali/game"
 

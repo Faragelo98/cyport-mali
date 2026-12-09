@@ -14,9 +14,10 @@
     X(vkCmdBlitImage, 0) X(vkCmdClearColorImage, 0) X(vkCmdClearDepthStencilImage, 0) X(vkCmdCopyBuffer, 0)      \
     X(vkCmdCopyBufferToImage, 0) X(vkCmdCopyImage, 0) X(vkCmdCopyImageToBuffer, 0) X(vkCmdDispatch, 0)           \
     X(vkCmdDispatchIndirect, 0) X(vkCmdDraw, 0) X(vkCmdDrawIndexed, 0) X(vkCmdDrawIndexedIndirect, 0)            \
-    X(vkCmdDrawIndirect, 0) X(vkCmdFillBuffer, 0) X(vkCmdPipelineBarrier, 0) X(vkCmdSetBlendConstants, 0)        \
+    X(vkCmdDrawIndirect, 0) X(vkCmdFillBuffer, 0) X(vkCmdPipelineBarrier, 0) X(vkCmdPipelineBarrier2, 0)          \
+    X(vkCmdSetBlendConstants, 0)        \
     X(vkCmdSetDepthBias, 0) X(vkCmdSetStencilCompareMask, 0) X(vkCmdSetStencilReference, 0)                      \
-    X(vkCmdSetStencilWriteMask, 0) X(vkCmdWriteTimestamp, 0) X(vkCmdResetQueryPool, 0) X(vkQueueSubmit, 1)       \
+    X(vkCmdSetStencilWriteMask, 0) X(vkCmdWriteTimestamp, 0) X(vkCmdResetQueryPool, 0) X(vkQueueSubmit, 1) X(vkQueueSubmit2, 1) \
     X(vkQueuePresentKHR, 1) X(vkAcquireNextImageKHR, 1) X(vkWaitForFences, 1) X(vkGetFenceStatus, 1)             \
     X(vkResetFences, 1) X(vkDeviceWaitIdle, 1) X(vkQueueWaitIdle, 1) X(vkAllocateMemory, 1) X(vkFreeMemory, 1)   \
     X(vkMapMemory, 1) X(vkCreateBuffer, 1) X(vkDestroyBuffer, 1) X(vkCreateImage, 1) X(vkDestroyImage, 1)        \
@@ -24,7 +25,7 @@
     X(vkCreateGraphicsPipelines, 1) X(vkCreateComputePipelines, 1) X(vkUpdateDescriptorSets, 1)                  \
     X(vkAllocateDescriptorSets, 1) X(vkAllocateCommandBuffers, 1) X(vkFreeCommandBuffers, 1)                    \
     X(vkBeginCommandBuffer, 1) X(vkEndCommandBuffer, 1) X(vkCreateFence, 1) X(vkDestroyFence, 1)                 \
-    X(vkCreateSemaphore, 1) X(vkDestroySemaphore, 1) X(vkGetQueryPoolResults, 1) X(vkCreateSampler, 1)
+    X(vkCreateSemaphore, 1) X(vkDestroySemaphore, 1) X(vkSignalSemaphore, 1) X(vkGetQueryPoolResults, 1) X(vkCreateSampler, 1)
 // Hand-written thunks (redundancy checks); index after the generic ones.
 #define CYP_VK_STATEFUL(X) \
     X(vkCmdBindPipeline) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdBindDescriptorSets) X(vkCmdBindIndexBuffer) X(vkCmdPushConstants)
@@ -504,16 +505,29 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
         const uint64_t ps = ev_order::g_plain_signals.load(std::memory_order_relaxed);
         static uint64_t s_cl = 0;
         const uint64_t cl = ev_order::g_cpu_late.load(std::memory_order_relaxed);
+        static uint64_t s_tls = 0, s_tlw = 0, s_tlc = 0, s_tlk = 0;
+        const uint64_t tls = g_stat_timeline_signals.load(std::memory_order_relaxed);
+        const uint64_t tlw = g_stat_timeline_waits.load(std::memory_order_relaxed);
+        const uint64_t tlc = g_stat_timeline_cpu_signals.load(std::memory_order_relaxed);
+        const uint64_t tlk = g_stat_timeline_skipped.load(std::memory_order_relaxed);
         CYP_LOGI(kTag, "Event order %.1fs: %llu shared-event waits committed, %llu of them before their signal, %llu "
-                 "set later by the CPU | plain MTLEvent (ignored): %llu waits, %llu signals", secs,
+                 "set later by the CPU | timeline sem: %llu GPU signals, %llu GPU waits, %llu CPU signals, %llu "
+                 "skipped | plain MTLEvent: %llu waits, %llu signals", secs,
                  static_cast<unsigned long long>(w - s_w), static_cast<unsigned long long>(we - s_we),
-                 static_cast<unsigned long long>(cl - s_cl), static_cast<unsigned long long>(pw - s_pw),
+                 static_cast<unsigned long long>(cl - s_cl),
+                 static_cast<unsigned long long>(tls - s_tls), static_cast<unsigned long long>(tlw - s_tlw),
+                 static_cast<unsigned long long>(tlc - s_tlc), static_cast<unsigned long long>(tlk - s_tlk),
+                 static_cast<unsigned long long>(pw - s_pw),
                  static_cast<unsigned long long>(ps - s_ps));
         s_cl = cl;
         s_w = w;
         s_we = we;
         s_pw = pw;
         s_ps = ps;
+        s_tls = tls;
+        s_tlw = tlw;
+        s_tlc = tlc;
+        s_tlk = tlk;
     }
     // Up to 0.1.127 every binding was its own call (see bind_vertex_buffers_locked).
     static uint64_t s_vbc = 0, s_vbb = 0;
@@ -694,9 +708,12 @@ void log_gpu_allocator(double secs) {
     if (!a) return;
     const vk::GpuAllocator::Stats s = a->take_window();
     const uint64_t pref = g_vk->take_dedicated_preferred();
-    static uint64_t s_prev_tex = 0, s_prev_tex_bytes = 0;
+    static uint64_t s_prev_tex = 0, s_prev_tex_bytes = 0, s_prev_skip = 0, s_prev_skip_bytes = 0;
     const uint64_t tex = g_stat_tex_gpu_zeroed.load(std::memory_order_relaxed);
     const uint64_t tex_bytes = g_stat_tex_gpu_zeroed_bytes.load(std::memory_order_relaxed);
+    const uint64_t skip = g_stat_tex_zero_skipped.load(std::memory_order_relaxed);
+    const uint64_t skip_bytes = g_stat_tex_zero_skipped_bytes.load(std::memory_order_relaxed);
+    const vk::VkContext::DedicatedCacheStats dc = g_vk->dedicated_cache_stats();
     auto mib = [](uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0); };
     CYP_LOGI(kTag,
              "GPU allocator %.1fs (M1): %u pools, %llu blocks %.0f MiB (%.0f MiB mapped) | used %.1f MiB in %llu ranges, "
@@ -704,7 +721,8 @@ void log_gpu_allocator(double secs) {
              "thread %llu (%.1f ms; %llu waited for another thread's block), freed %llu | dedicated instead: %llu too "
              "large, %llu no fit, %llu unpooled type, "
              "%llu images the driver wants alone | dedicated memory freed on the allocator's thread: %llu (%.1f MiB, "
-             "%.1f ms) | textures zeroed at creation %llu (%.1f MiB) | pools: %s",
+             "%.1f ms) | textures zeroed at creation %llu (%.1f MiB), fills skipped (fully uploaded first) %llu "
+             "(%.1f MiB) | dedicated cache: reused %llu (%.1f MiB), held %.1f MiB | pools: %s",
              secs, s.pools, static_cast<unsigned long long>(s.blocks), mib(s.block_bytes), mib(s.mapped_block_bytes),
              mib(s.used_bytes), static_cast<unsigned long long>(s.live), mib(s.free_bytes), mib(s.largest_free),
              static_cast<unsigned long long>(s.allocs), static_cast<unsigned long long>(s.frees),
@@ -715,9 +733,13 @@ void log_gpu_allocator(double secs) {
              static_cast<unsigned long long>(s.unpooled), static_cast<unsigned long long>(pref),
              static_cast<unsigned long long>(s.queued_frees), mib(s.queued_free_bytes),
              static_cast<double>(s.queued_free_ns) * 1e-6, static_cast<unsigned long long>(tex - s_prev_tex),
-             mib(tex_bytes - s_prev_tex_bytes), s.per_pool.c_str());
+             mib(tex_bytes - s_prev_tex_bytes), static_cast<unsigned long long>(skip - s_prev_skip),
+             mib(skip_bytes - s_prev_skip_bytes), static_cast<unsigned long long>(dc.reused),
+             mib(dc.reused_bytes), mib(dc.held_bytes), s.per_pool.c_str());
     s_prev_tex = tex;
     s_prev_tex_bytes = tex_bytes;
+    s_prev_skip = skip;
+    s_prev_skip_bytes = skip_bytes;
 }
 
 void log_window(double secs, uint64_t frames) {
@@ -911,22 +933,24 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
     }
     {
         // Two drawables per rendered frame = the game's own frame generation is presenting generated frames.
-        static uint64_t s_prev[6] = {};
-        const uint64_t now[6] = {g_stat_next_drawable.load(std::memory_order_relaxed),
+        static uint64_t s_prev[7] = {};
+        const uint64_t now[7] = {g_stat_next_drawable.load(std::memory_order_relaxed),
                                  g_stat_next_drawable_failed.load(std::memory_order_relaxed),
                                  g_stat_present_plain.load(std::memory_order_relaxed),
                                  g_stat_present_min_duration.load(std::memory_order_relaxed),
                                  g_stat_present_at_time.load(std::memory_order_relaxed),
-                                 g_stat_present_replaced.load(std::memory_order_relaxed)};
+                                 g_stat_present_replaced.load(std::memory_order_relaxed),
+                                 g_stat_next_drawable_reused.load(std::memory_order_relaxed)};
         CYP_LOGI(kTag, "Drawables %.1fs: nextDrawable %llu (%llu failed) | presentDrawable: %llu, "
                  "afterMinimumDuration: %llu (longest %.1f ms), atTime: %llu | replaced on the same command buffer %llu "
-                 "| shown %llu",
+                 "| reused (0.1.303 acquire guard) %llu | shown %llu",
                  secs, static_cast<unsigned long long>(now[0] - s_prev[0]), static_cast<unsigned long long>(now[1] - s_prev[1]),
                  static_cast<unsigned long long>(now[2] - s_prev[2]), static_cast<unsigned long long>(now[3] - s_prev[3]),
                  static_cast<double>(g_stat_present_duration_max_us.exchange(0, std::memory_order_relaxed)) * 1e-3,
                  static_cast<unsigned long long>(now[4] - s_prev[4]), static_cast<unsigned long long>(now[5] - s_prev[5]),
+                 static_cast<unsigned long long>(now[6] - s_prev[6]),
                  static_cast<unsigned long long>(cur.frames - prev.frames));
-        for (int i = 0; i < 6; ++i) s_prev[i] = now[i];
+        for (int i = 0; i < 7; ++i) s_prev[i] = now[i];
     }
     {
         // objc_msgSend method cache: slow lookups are cache misses (first call of a class + selector, or after a

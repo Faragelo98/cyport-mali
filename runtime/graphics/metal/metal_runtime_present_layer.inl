@@ -52,6 +52,13 @@ std::atomic<bool> g_fg_stale_present{false}, g_fg_stale_game{false};
 // ran between the caller's first store and these locks (apply_surface_changes) cannot leave it cleared.
 bool release_lost_swapchain() {
     ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+    // 0.1.303 (submit): flush the submit batch first: vkDeviceWaitIdle below only waits for work on the queue,
+    // and a batched command buffer that rendered into a swapchain image must be submitted before the swapchain
+    // is destroyed. ExclusiveRec keeps new commits out while this runs.
+    {
+        SubmitLock order;
+        submit_batch_flush_locked();
+    }
     std::lock_guard slock(g_swapchain_op_mtx);
     std::lock_guard qlock(g_vk->queue_mutex());
     g_surface_lost.store(true, std::memory_order_release);
@@ -83,6 +90,12 @@ void apply_surface_changes() {
         bool ok = false, dead = false;
         {
             ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            // 0.1.303 (submit): flush the submit batch first (see release_lost_swapchain): vkDeviceWaitIdle
+            // below only waits for work on the queue.
+            {
+                SubmitLock order;
+                submit_batch_flush_locked();
+            }
             std::lock_guard slock(g_swapchain_op_mtx);
             std::lock_guard qlock(g_vk->queue_mutex());  // vkDeviceWaitIdle; no present while the swapchain changes
             if (g_surface_epoch.load(std::memory_order_acquire) != epoch) {
@@ -125,6 +138,12 @@ void apply_surface_changes() {
         bool ok = false;
         {
             ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            // 0.1.303 (submit): flush the submit batch first (see release_lost_swapchain): vkDeviceWaitIdle
+            // below only waits for work on the queue.
+            {
+                SubmitLock order;
+                submit_batch_flush_locked();
+            }
             std::lock_guard slock(g_swapchain_op_mtx);
             std::lock_guard qlock(g_vk->queue_mutex());
             if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return;
@@ -145,6 +164,12 @@ void apply_surface_changes() {
             bool ok = false;
             {
                 ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+                // 0.1.303 (submit): flush the submit batch first (see release_lost_swapchain): vkDeviceWaitIdle
+                // below only waits for work on the queue.
+                {
+                    SubmitLock order;
+                    submit_batch_flush_locked();
+                }
                 std::lock_guard slock(g_swapchain_op_mtx);
                 std::lock_guard qlock(g_vk->queue_mutex());
                 if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return;
@@ -165,6 +190,12 @@ void apply_surface_changes() {
         bool ok = false;
         {
             ExclusiveRec lock(g_vk_cmd_mtx, kExSwapchain);
+            // 0.1.303 (submit): flush the submit batch first (see release_lost_swapchain): vkDeviceWaitIdle
+            // below only waits for work on the queue.
+            {
+                SubmitLock order;
+                submit_batch_flush_locked();
+            }
             std::lock_guard slock(g_swapchain_op_mtx);
             std::lock_guard qlock(g_vk->queue_mutex());
             if (g_surface_lost.load(std::memory_order_acquire) || g_vk->swapchain() == VK_NULL_HANDLE) return;

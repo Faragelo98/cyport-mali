@@ -47,6 +47,7 @@
     X(vkGetDeviceQueue)                           \
     X(vkDeviceWaitIdle)                           \
     X(vkQueueSubmit)                              \
+    X(vkQueueSubmit2)                             \
     X(vkQueueWaitIdle)                            \
     X(vkQueuePresentKHR)                          \
     X(vkCreateSwapchainKHR)                       \
@@ -108,6 +109,8 @@
     X(vkResetEvent)                               \
     X(vkCreateSemaphore)                          \
     X(vkDestroySemaphore)                         \
+    X(vkSignalSemaphore)                          \
+    X(vkResetQueryPool)                           \
     X(vkCreateQueryPool)                          \
     X(vkDestroyQueryPool)                         \
     X(vkGetQueryPoolResults)                      \
@@ -134,6 +137,7 @@
     X(vkCmdDrawIndirect)                          \
     X(vkCmdFillBuffer)                            \
     X(vkCmdPipelineBarrier)                       \
+    X(vkCmdPipelineBarrier2)  /* 0.1.303 TBDR: synchronization2 for the narrow dispatch / layout barriers */ \
     X(vkCmdPushConstants)                         \
     X(vkCmdResetQueryPool)                        \
     X(vkCmdSetBlendConstants)                     \

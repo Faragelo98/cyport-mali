@@ -374,6 +374,7 @@ struct CypCAMetalDrawable : objc::ObjcObject {
     // scaled to fit (aspect kept) and centered, with black bars around it. See record_drawable_composite.
     bool composite = false;
     bool acquire_taken = false;  // composite: acquire_sem already waited on by a submitted command buffer
+    bool presented = false;      // 0.1.303 (submit): presentDrawable: was called on this drawable (acquire guard)
     VkImage swap_image = VK_NULL_HANDLE;
     VkExtent2D swap_extent{};
 };
@@ -417,6 +418,28 @@ struct CypMTLCommandBuffer : objc::ObjcObject {
         uint64_t begin, end;
         bool write;
     } xfer_ranges[16]{};
+    // Compute -> compute barrier pruning (0.1.303 TBDR): buffer addresses (BDA) and bindless texture
+    // slots written by dispatches recorded into `cmd` since the last barrier that made them visible
+    // (see compute_dirty_* in metal_runtime_core_formats_barriers.inl). The dispatch prologue skips
+    // its barrier only when the new dispatch touches none of them. compute_dirty_all (set overflow,
+    // or a dispatch whose resources could not be enumerated) forces the barrier. Cleared together
+    // with compute_finish_pending. Empty with compute_finish_pending set = pending writes from a
+    // dispatch that does not record here (the frame-generation snapshot): never skips.
+    static constexpr uint32_t kComputeDirtyBufs = 64;
+    static constexpr uint32_t kComputeDirtyTexs = 64;
+    uint64_t compute_dirty_bufs[kComputeDirtyBufs]{};
+    uint32_t compute_dirty_texs[kComputeDirtyTexs]{};
+    uint32_t compute_dirty_nbufs = 0, compute_dirty_ntexs = 0;
+    bool compute_dirty_all = false;
+    // Last viewport / scissor sent to `cmd` (0.1.303 TBDR): apply_raster_state_locked re-sent both
+    // on every raster-owner change and a pass begin sent them unconditionally — the 0.1.302 log shows
+    // 28-31% of the vkCmdSetViewport / vkCmdSetScissor calls repeat the previous value on the same
+    // command buffer. cb_set_viewport_locked / cb_set_scissor_locked skip the repeat; the cache is
+    // invalidated where the command buffer's dynamic state is reset (a fresh vkBeginCommandBuffer, a
+    // chunk split, vkCmdExecuteCommands) and by a new render pass (see cb_render_encoder_impl).
+    bool vp_valid = false, sc_valid = false;
+    VkViewport last_vp{};
+    VkRect2D last_sc{};
     VkImage last_upload_image = VK_NULL_HANDLE;  // statistics: destination of the previous buffer->texture copy
     // Open run of blit-encoder buffer -> texture uploads (upload_run_close_locked): consecutive uploads into one
     // image share one pair of layout transitions instead of a pair each. Inside this command buffer upload_image

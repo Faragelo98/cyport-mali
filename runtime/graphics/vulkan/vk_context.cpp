@@ -20,6 +20,7 @@
 #include "../../core/device_info.hpp"
 #include "../../core/logger.hpp"
 #include "gpu_allocator.hpp"
+#include "vk_driver_loader.hpp"
 
 namespace cyport::gfx::vk {
 namespace {
@@ -64,10 +65,15 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts) {
     app.pApplicationName = "cyport-mali";
     app.apiVersion = VK_API_VERSION_1_3;
 
+    // The instance extensions actually requested: inst_exts plus VK_EXT_debug_utils when the address-binding
+    // report is requested (0.1.306; the messenger that delivers BIND/UNBIND events needs it, and it is not
+    // otherwise enabled). setup_validation() resets ici to this list; the debug-utils entry is appended to it
+    // below, once the loader functions are available to enumerate the instance extensions.
+    std::vector<const char*> inst_exts_eff = inst_exts;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
-    ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
-    ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+    ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts_eff.size());
+    ici.ppEnabledExtensionNames = inst_exts_eff.empty() ? nullptr : inst_exts_eff.data();
 
     // DIAGNOSTIC (marker cyport_vk_validation -> CYPORT_VK_VALIDATION, 2026-12-05, Adreno 830 DEVICE_LOST hunt): the
     // Khronos validation layer, bundled only in debug APKs (tools/build_apk.py --validation-layer), with
@@ -92,8 +98,8 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts) {
         ici.enabledLayerCount = 0;
         ici.ppEnabledLayerNames = nullptr;
         ici.pNext = nullptr;
-        ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
-        ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+        ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts_eff.size());
+        ici.ppEnabledExtensionNames = inst_exts_eff.empty() ? nullptr : inst_exts_eff.data();
         validation_ = false;
         if (!val_mode || !vkGetInstanceProcAddr) return;
         auto enum_layers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
@@ -128,8 +134,12 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts) {
                 debug_utils = debug_utils || std::strcmp(le[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
             }
         }
-        exts_val = inst_exts;
-        if (debug_utils) exts_val.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+        exts_val = inst_exts_eff;
+        // inst_exts_eff already carries VK_EXT_debug_utils when the address-binding report is requested:
+        // do not list it twice (strcmp: these are string literals, not the same pointer).
+        bool have_debug_utils = false;
+        for (const char* e : exts_val) have_debug_utils = have_debug_utils || std::strcmp(e, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+        if (debug_utils && !have_debug_utils) exts_val.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         exts_val.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
         ici.enabledExtensionCount = static_cast<uint32_t>(exts_val.size());
         ici.ppEnabledExtensionNames = exts_val.data();
@@ -152,8 +162,8 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts) {
             ici.enabledLayerCount = 0;
             ici.ppEnabledLayerNames = nullptr;
             ici.pNext = nullptr;
-            ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
-            ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
+            ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts_eff.size());
+            ici.ppEnabledExtensionNames = inst_exts_eff.empty() ? nullptr : inst_exts_eff.data();
             validation_ = false;
             r = vkCreateInstance(&ici, nullptr, &instance_);
         }
@@ -170,12 +180,75 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts) {
         return true;
     };
 
+#ifdef __ANDROID__
+    // Custom Vulkan driver (launcher "Vulkan driver" setting): try the private loader copy whose
+    // HAL is the chosen driver first; every failure falls back to the system driver with a log
+    // line, never a crash and never a silent system-driver run (the instance is destroyed when
+    // the hook did not load the custom HAL, so driver_label_ only says "custom:" for a run that
+    // really ran on it).
+    if (!driver_cfg_.driver_lib.empty()) {
+        const std::string label = "custom:" + driver_cfg_.driver_lib;
+        void* loader = open_custom_vulkan_loader(driver_cfg_);
+        if (!loader) {
+            CYP_LOGE(kTag, "Custom driver %s/%s not loaded, falling back to the system driver",
+                     driver_cfg_.driver_dir.c_str(), driver_cfg_.driver_lib.c_str());
+        } else if (!load_vulkan_global_functions(loader, label.c_str())) {
+            CYP_LOGE(kTag, "Custom loader copy has no usable entry points, falling back to the system driver");
+        } else if (try_create(label.c_str())) {
+            const std::string status = custom_driver_status();
+            CYP_LOGI(kTag, "Custom driver hook status: %s", status.c_str());
+            if (custom_driver_hal_loaded()) {
+                driver_label_ = label;
+                load_vulkan_instance_functions(instance_);
+                install_validation_messenger();
+                return true;
+            }
+            // The loader copy found a HAL, but not through our hook: that is the system driver.
+            CYP_LOGE(kTag, "Instance was created but the custom HAL was not loaded by the hook; "
+                           "dropping it and using the system driver");
+            vkDestroyInstance(instance_, nullptr);
+            instance_ = VK_NULL_HANDLE;
+        } else {
+            CYP_LOGE(kTag, "Custom driver rejected vkCreateInstance (hook status: %s), falling back "
+                           "to the system driver", custom_driver_status().c_str());
+        }
+    }
+#else
+    // Non-Android builds have no custom driver: driver_cfg_ is ignored.
+#endif
+
     void* sys = open_system_vulkan_loader();
     if (!load_vulkan_global_functions(sys, "system")) return false;
+    // VK_EXT_device_address_binding_report (0.1.306) delivers its events through a debug-utils messenger, so
+    // the instance needs VK_EXT_debug_utils whenever the report was requested. Checked here, after the loader
+    // functions are available: if the loader has no debug utils, the report is silently unavailable (the device
+    // feature stays off and describe_image_address reports no ranges) — never a reason to fail startup.
+    if (address_binding_report_requested_) {
+        auto enum_exts = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
+            vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceExtensionProperties"));
+        uint32_t n = 0;
+        bool have = false;
+        if (enum_exts && enum_exts(nullptr, &n, nullptr) == VK_SUCCESS && n) {
+            std::vector<VkExtensionProperties> le(n);
+            enum_exts(nullptr, &n, le.data());
+            for (uint32_t i = 0; i < n; ++i)
+                have = have || std::strcmp(le[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+        }
+        if (have) {
+            inst_exts_eff.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts_eff.size());
+            ici.ppEnabledExtensionNames = inst_exts_eff.data();
+        } else {
+            CYP_LOGW(kTag, "VK_EXT_device_address_binding_report requested but the loader has no VK_EXT_debug_utils: "
+                     "image addresses will not be reported (dispatch records still work)");
+            address_binding_report_requested_ = false;
+        }
+    }
     if (!try_create("system")) return false;
     driver_label_ = "system";
     load_vulkan_instance_functions(instance_);
     install_validation_messenger();
+    install_address_binding_messenger();
     return true;
 }
 
@@ -327,8 +400,12 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
         has_buffer_marker_ = true;
     }
 
+    // VK_KHR_16bit_storage: float16_t in storage buffers / push constants (MetalFX colour math,
+    // RelaxedPrecision). Queried and enabled only where the driver reports it, like every other feature here.
+    VkPhysicalDeviceVulkan11Features vk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    vk11.pNext = &vk12;
     vk12.pNext = &vk13;
     // VK_EXT_device_fault: GPU fault address / vendor report after DEVICE_LOST.
     const bool fault_ext = avail_set.count(VK_EXT_DEVICE_FAULT_EXTENSION_NAME) != 0;
@@ -349,6 +426,16 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
     if (fault_ext) {
         *query_tail = &fault_feat;
         query_tail = &fault_feat.pNext;
+    }
+    // VK_EXT_device_address_binding_report (0.1.306): the driver's BIND/UNBIND events for images / device
+    // memory, delivered through a debug-utils messenger (install_address_binding_messenger). Queried here
+    // like every other feature; only enabled when requested (set_address_binding_report_requested, before init()).
+    const bool abr_ext = avail_set.count(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME) != 0;
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT abr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
+    if (abr_ext) {
+        *query_tail = &abr_feat;
+        query_tail = &abr_feat.pNext;
     }
     if (eds3_ext) {
         *query_tail = &eds3_feat;
@@ -396,11 +483,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
         query_tail = &rq_feat.pNext;
     }
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    feat2.pNext = &vk12;
+    feat2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
     has_bda_ = (vk12.bufferDeviceAddress == VK_TRUE);
+    has_astc_ = (feat2.features.textureCompressionASTC_LDR == VK_TRUE);  // 0.1.308: BC -> ASTC transcode
+    has_synchronization2_ = (vk13.synchronization2 == VK_TRUE);  // 0.1.303 TBDR: gates vkCmdPipelineBarrier2
 
     {
         const bool has13 = props.apiVersion >= VK_API_VERSION_1_3;
@@ -476,12 +565,20 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
                  "clip-distance vertex shaders will fail");
     }
     CYP_LOGI(kTag, "Features: BC=%u ETC2=%u ASTC=%u cubeArray=%u gatherExt=%u storageWriteNoFmt=%u storageReadNoFmt=%u "
-             "fragStores=%u int64=%u int16=%u float16=%u",
+             "fragStores=%u int64=%u int16=%u float16=%u storage16=%u/%u/%u",
              feat2.features.textureCompressionBC, feat2.features.textureCompressionETC2,
              feat2.features.textureCompressionASTC_LDR, feat2.features.imageCubeArray,
              feat2.features.shaderImageGatherExtended, feat2.features.shaderStorageImageWriteWithoutFormat,
              feat2.features.shaderStorageImageReadWithoutFormat, feat2.features.fragmentStoresAndAtomics,
-             feat2.features.shaderInt64, feat2.features.shaderInt16, vk12.shaderFloat16);
+             feat2.features.shaderInt64, feat2.features.shaderInt16, vk12.shaderFloat16,
+             vk11.storageBuffer16BitAccess, vk11.uniformAndStorageBuffer16BitAccess, vk11.storagePushConstant16);
+    // VK_KHR_16bit_storage: enable each feature only where the query above reported it (VK_FALSE where the
+    // driver does not offer it is valid to request). storageInputOutput16 is deliberately NOT enabled: no
+    // shader needs 16-bit vertex/fragment interface variables, and enabling it would change varying handling.
+    VkPhysicalDeviceVulkan11Features en11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    en11.storageBuffer16BitAccess = vk11.storageBuffer16BitAccess;
+    en11.uniformAndStorageBuffer16BitAccess = vk11.uniformAndStorageBuffer16BitAccess;
+    en11.storagePushConstant16 = vk11.storagePushConstant16;
     VkPhysicalDeviceVulkan12Features en12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     en12.bufferDeviceAddress = vk12.bufferDeviceAddress;
     en12.scalarBlockLayout = vk12.scalarBlockLayout;
@@ -489,6 +586,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
     has_mirror_clamp_ = vk12.samplerMirrorClampToEdge == VK_TRUE;
     en12.descriptorIndexing = vk12.descriptorIndexing;
     en12.timelineSemaphore = vk12.timelineSemaphore;
+    // Timeline semaphores (Vulkan 1.2 core): the Arm driver on the 15T Pro offers the feature (log 221842 lists
+    // VK_KHR_timeline_semaphore); it is enabled here whenever offered and never enabled twice — this is the only
+    // place that sets it. MTLSharedEvent is backed by one per event (0.1.303).
+    has_timeline_semaphore_ = vk12.timelineSemaphore == VK_TRUE;
+    CYP_LOGI(kTag, "Timeline semaphores: %s (vk12.timelineSemaphore=%u)", has_timeline_semaphore_ ? "on" : "NOT offered by the driver: MTLSharedEvent stays CPU-only", vk12.timelineSemaphore);
     en12.shaderFloat16 = vk12.shaderFloat16;
     en12.shaderInt8 = vk12.shaderInt8;
     en12.storageBuffer8BitAccess = vk12.storageBuffer8BitAccess;
@@ -521,6 +623,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
     CYP_LOGI(kTag, "robustImageAccess=%u -> %s", vk13.robustImageAccess,
              robust_image_off_ ? "OFF (launcher A/B experiment)" : vk13.robustImageAccess ? "on" : "unsupported");
     en12.pNext = &en13;
+    en11.pNext = &en12;
     VkPhysicalDeviceFaultFeaturesEXT en_fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     void** enable_tail = &en13.pNext;
     if (fault_ext && fault_feat.deviceFault) {
@@ -531,6 +634,23 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
         dev_exts.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
         has_device_fault_ = true;
     }
+    // VK_EXT_device_address_binding_report (0.1.306): only when requested before init() (forensic runs) and the
+    // driver offers the feature. Without it the image registry stays empty and fault attribution falls back to
+    // the bindless slot metadata (Layer B) — never a reason to fail device creation.
+    VkPhysicalDeviceAddressBindingReportFeaturesEXT en_abr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ADDRESS_BINDING_REPORT_FEATURES_EXT};
+    if (abr_ext && abr_feat.reportAddressBinding && address_binding_report_requested_) {
+        en_abr.reportAddressBinding = VK_TRUE;
+        *enable_tail = &en_abr;
+        enable_tail = &en_abr.pNext;
+        dev_exts.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
+        has_address_binding_report_ = true;
+    }
+    CYP_LOGI(kTag, "VK_EXT_device_address_binding_report: available=%u feature=%u requested=%u -> %s",
+             abr_ext ? 1u : 0u, abr_ext ? abr_feat.reportAddressBinding : 0u,
+             address_binding_report_requested_ ? 1u : 0u,
+             has_address_binding_report_ ? "ON (image GPU addresses feed fault attribution)"
+                                         : "off (fault attribution uses bindless slot metadata only)");
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT en_eds3{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
     if (eds3_ext && eds3_feat.extendedDynamicState3DepthClampEnable && feat2.features.depthClamp) {
@@ -642,7 +762,16 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
     // setting decides whether it traces). Known risk: Turnip v27.0.0-20261123-A8xx hangs for ~10 s in every structure
     // build above 8192 leaves (tools/qgl_probe/turnip_rt_checks.py, docs/workarounds.md item 23). Up to 0.1.230 a
     // driver self-test in its own process could keep such a build out; it was unused since 0.1.199 and is gone.
-    if (rt_usable && ray_query_requested_) {
+    // Mali safety gate (upstream 0.1.298, ported from Machlator): on Mali (vendorID 0x13B5) ray query stays off
+    // unless the cyport_mali_rt marker file exists — on Mali-G720/G615 ray query enabled created ~100 RT pipelines
+    // with zero function handles and both runs lost the device (translation faults). Seif's G925 logs never showed
+    // DEVICE_LOST with RT on, so this is a safety default, not a fix for a crash he had.
+    const bool mali_no_rt = props.vendorID == 0x13B5 && !mali_ray_query_;
+    if (mali_no_rt && rt_usable && ray_query_requested_) {
+        CYP_LOGI(kTag, "Ray query: Mali gate (upstream 0.1.298): ray query stays OFF on Mali without the "
+                 "cyport_mali_rt marker file (requested, but blocked)");
+    }
+    if (rt_usable && ray_query_requested_ && !mali_no_rt) {
         en_as.accelerationStructure = VK_TRUE;
         en_rq.rayQuery = VK_TRUE;
         en_as.pNext = &en_rq;
@@ -660,7 +789,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
              avail_set.count("VK_KHR_ray_tracing_position_fetch") ? 1u : 0u,
              rt_ext ? as_feat.accelerationStructure : 0u, rt_ext ? rq_feat.rayQuery : 0u,
              ray_query_requested_ ? 1u : 0u, has_ray_query_ ? 1u : 0u);
-    enable_feat2.pNext = &en12;
+    enable_feat2.pNext = &en11;
 
     const char* prio_ext = avail_set.count(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME) != 0
                                ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
@@ -767,6 +896,41 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
         }
     }
 
+    // Driver profile: one line that says which driver the run is on and which Arm-only
+    // features it lost, so a phone log proves the driver and the degradation without reading
+    // the whole extension list. PanVK is Mesa for the same Mali GPU (vendorID stays 0x13B5),
+    // so the vendor alone does not tell it apart from Arm's driver: driverID / driverName do.
+    {
+        VkPhysicalDeviceDriverProperties drv2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p22{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p22.pNext = &drv2;
+        vkGetPhysicalDeviceProperties2(physical_device_, &p22);
+        VkPhysicalDeviceFeatures2 f22{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        vkGetPhysicalDeviceFeatures2(physical_device_, &f22);
+#ifdef VK_DRIVER_ID_MESA_PANVK
+        const bool panvk = drv2.driverID == VK_DRIVER_ID_MESA_PANVK ||
+                           std::strstr(drv2.driverName, "PanVK") != nullptr;
+#else
+        const bool panvk = std::strstr(drv2.driverName, "PanVK") != nullptr;
+#endif
+        const bool custom = driver_label_.rfind("custom:", 0) == 0;
+        CYP_LOGI(kTag,
+                 "Driver profile [%s]: %s (driverID %d '%s') | Arm-only: load_store_op_none %s, "
+                 "image_compression_control %s (AFBC %s), textureCompressionBC %s (BC textures %s) | "
+                 "subgroup %u, UBO cbuffers %s, ray_query %s",
+                 driver_label_.c_str(),
+                 panvk ? "Mesa PanVK (custom driver)" : (custom ? "custom driver" : "Arm Mali (system driver)"),
+                 static_cast<int>(drv2.driverID), drv2.driverName,
+                 has_load_store_op_none_ ? "ON" : "OFF",
+                 has_img_compression_query_ ? "ON" : "OFF",
+                 has_img_compression_query_ ? "driver-managed" : "unavailable",
+                 f22.features.textureCompressionBC ? "ON" : "OFF",
+                 f22.features.textureCompressionBC ? "native" : "decoded on GPU/CPU",
+                 translated_subgroup_size_,
+                 ubo_cbuffers_ ? "ON" : "OFF",
+                 has_ray_query_ ? "ON" : "OFF");
+    }
+
     VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     cpci.queueFamilyIndex = graphics_qf_;
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -793,12 +957,14 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
 
 bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint32_t height) {
     if (surface_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) return false;
-    // The swapchain this one replaces (recreate_swapchain: OUT_OF_DATE, a resize, a rotation) is named as oldSwapchain
-    // and destroyed only once the new one exists: Android refuses a second swapchain on a window that still has one
-    // unless it names it (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR), and hands the window's buffers over from the old one.
+    // The swapchain this one replaces is named as oldSwapchain and destroyed only once the new one exists: Android
+    // refuses a second swapchain on a window that still has one unless it names it
+    // (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR), and hands the window's buffers over from the old one.
     // vkCreateSwapchainKHR retires the old swapchain even when it fails, so every failure below drops it as well: the
     // caller is left without a swapchain, as when the old one was destroyed first. Callers guarantee the device is
     // idle (no GPU work on the old images). replace_surface destroys the old swapchain itself (another surface).
+    // recreate_swapchain() destroys the old swapchain before calling here (0.1.303: drain, destroy, then create),
+    // so on that path oldSwapchain is VK_NULL_HANDLE and the handover below is a no-op.
     VkSwapchainKHR old_swapchain = swapchain_;
     const bool replacing = old_swapchain != VK_NULL_HANDLE;
     std::vector<VkImageView> old_views;
@@ -906,6 +1072,9 @@ bool VkContext::create_swapchain(ANativeWindow* /*window*/, uint32_t width, uint
     swci.imageColorSpace = chosen.colorSpace;
     swci.imageExtent = image_extent;
     swci.imageArrayLayers = 1;
+    // No VK_IMAGE_USAGE_STORAGE_BIT: swapchain images are written only by the present copy (a colour attachment
+    // write / transfer into them) and never by a shader; a storage usage would also forbid the AFBC-less
+    // presentation path the driver takes for them. The AFBC storage deferral (0.1.301) never touches these images.
     swci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     // TRANSFER_SRC lets the present-brightness diagnostic (metal_runtime flash_probe) read a few pixels back.
     swapchain_readable_ = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
@@ -1036,6 +1205,8 @@ void VkContext::shutdown() {
             vkDeviceWaitIdle(device_);
         }
         destroy_swapchain();
+        drain_dedicated_cache();  // freed dedicated memory the cache held, before the allocator shuts down
+        drain_heap_slabs();       // fully empty heap slabs go back (live slices: the device frees them)
         if (allocator_) {
             // Its blocks go with the device; resources still bound to them are not destroyed after this (device_ is
             // null for destroy_buffer / destroy_image).
@@ -1064,6 +1235,13 @@ void VkContext::shutdown() {
                 destroy(instance_, val_messenger_, nullptr);
             }
             val_messenger_ = VK_NULL_HANDLE;
+        }
+        if (abr_messenger_ != VK_NULL_HANDLE) {
+            if (auto destroy = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
+                    vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"))) {
+                destroy(instance_, abr_messenger_, nullptr);
+            }
+            abr_messenger_ = VK_NULL_HANDLE;
         }
         vkDestroyInstance(instance_, nullptr);
         instance_ = VK_NULL_HANDLE;
@@ -1114,6 +1292,72 @@ void VkContext::install_validation_messenger() {
     CYP_LOGW(kTag, "Validation messenger: %s (%d)", r == VK_SUCCESS ? "installed" : "FAILED", static_cast<int>(r));
 }
 
+namespace {
+// VK_EXT_device_address_binding_report (0.1.306): the driver chains a VkDeviceAddressBindingCallbackDataEXT
+// into the debug-utils message's pNext for every image / device-memory BIND and UNBIND. The callback runs on a
+// driver thread: it does nothing but forward the event to the context's registry (one map insert/erase under one
+// mutex). It never logs, never allocates in a way that can re-enter the driver, and never takes a second lock —
+// a deadlock here would hang the run at the first image creation.
+VKAPI_ATTR VkBool32 VKAPI_CALL address_binding_message(VkDebugUtilsMessageSeverityFlagBitsEXT /*severity*/,
+                                                       VkDebugUtilsMessageTypeFlagsEXT types,
+                                                       const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                                       void* user) {
+    if (!data || !user) return VK_FALSE;
+    if ((types & VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT) == 0) return VK_FALSE;
+    const VkBaseInStructure* p = reinterpret_cast<const VkBaseInStructure*>(data->pNext);
+    const VkDeviceAddressBindingCallbackDataEXT* bind = nullptr;
+    while (p) {
+        if (p->sType == VK_STRUCTURE_TYPE_DEVICE_ADDRESS_BINDING_CALLBACK_DATA_EXT) {
+            bind = reinterpret_cast<const VkDeviceAddressBindingCallbackDataEXT*>(p);
+            break;
+        }
+        p = p->pNext;
+    }
+    if (!bind) return VK_FALSE;
+    uint64_t object = 0;
+    uint32_t object_type = 0;
+    if (data->objectCount > 0 && data->pObjects) {
+        object = data->pObjects[0].objectHandle;
+        object_type = static_cast<uint32_t>(data->pObjects[0].objectType);
+    }
+    const bool internal = (bind->flags & VK_DEVICE_ADDRESS_BINDING_INTERNAL_OBJECT_BIT_EXT) != 0;
+    static_cast<VkContext*>(user)->note_address_binding(
+        bind->baseAddress, bind->size, object, object_type, internal,
+        bind->bindingType == VK_DEVICE_ADDRESS_BINDING_TYPE_BIND_EXT);
+    return VK_FALSE;
+}
+}  // namespace
+
+void VkContext::install_address_binding_messenger() {
+    if (!address_binding_report_requested_ || instance_ == VK_NULL_HANDLE) return;
+    auto create = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
+        vkGetInstanceProcAddr(instance_, "vkCreateDebugUtilsMessengerEXT"));
+    if (!create) {
+        CYP_LOGE(kTag, "Address binding report: vkCreateDebugUtilsMessengerEXT missing; image addresses will not "
+                 "be reported (dispatch records still work)");
+        address_binding_report_requested_ = false;
+        return;
+    }
+    VkDebugUtilsMessengerCreateInfoEXT ci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    // All severities: the spec does not pin which severity a BIND/UNBIND event carries, and the message type is
+    // already restricted to address binding, so nothing else reaches the callback.
+    ci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT |
+                         VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+    ci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
+    ci.pfnUserCallback = address_binding_message;
+    ci.pUserData = this;
+    const VkResult r = create(instance_, &ci, nullptr, &abr_messenger_);
+    if (r != VK_SUCCESS) {
+        CYP_LOGE(kTag, "Address binding messenger: FAILED (%d); image addresses will not be reported (dispatch "
+                 "records still work)", static_cast<int>(r));
+        abr_messenger_ = VK_NULL_HANDLE;
+        address_binding_report_requested_ = false;
+        return;
+    }
+    CYP_LOGI(kTag, "Address binding messenger: installed (VK_EXT_device_address_binding_report events feed the "
+             "fault-attribution image registry)");
+}
+
 bool VkContext::acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_sem, VkResult* out_result,
                                    uint64_t timeout_ns) {
     if (swapchain_ == VK_NULL_HANDLE) {
@@ -1160,7 +1404,22 @@ bool VkContext::acquire_next_image(uint32_t& out_image_idx, VkSemaphore signal_s
 }
 
 bool VkContext::recreate_swapchain(uint32_t width, uint32_t height) {
-    if (surface_ == VK_NULL_HANDLE) return false;
+    if (surface_ == VK_NULL_HANDLE || device_ == VK_NULL_HANDLE) return false;
+    // Ordering (0.1.303): the callers already hold queue_mutex() and waited idle once; wait again here so a future
+    // caller that forgets cannot destroy a swapchain that is still in flight — with the queue drained nothing is
+    // presenting from, acquiring from, or rendering into the old images. Only then destroy the old swapchain
+    // (destroy_swapchain), so the new one is created with oldSwapchain = VK_NULL_HANDLE: Android can no longer
+    // answer VK_ERROR_NATIVE_WINDOW_IN_USE_KHR for a window that still has a swapchain, and no present can race
+    // the rebuild. create_swapchain() still keeps its oldSwapchain handover + NATIVE_WINDOW_IN_USE retry for
+    // direct callers; the recreate path no longer uses it.
+    vkDeviceWaitIdle(device_);
+    destroy_swapchain();
+    // The GPU timestamp pool (metal_runtime_diag_gpu.inl) holds results of command buffers that just finished;
+    // reset it while nothing is in flight so no stale slot is read back for a submission number after the
+    // rebuild. vkResetQueryPool needs exactly this state (no pending command buffer uses the pool).
+    if (timestamp_pool_ != VK_NULL_HANDLE && timestamp_pool_count_ != 0 && vkResetQueryPool) {
+        vkResetQueryPool(device_, timestamp_pool_, 0, timestamp_pool_count_);
+    }
     forced_extent_ = {width, height};  // (0, 0): the size the surface reports
     return create_swapchain(nullptr, swapchain_extent_.width ? swapchain_extent_.width : 1920,
                             swapchain_extent_.height ? swapchain_extent_.height : 1080);
@@ -1192,7 +1451,8 @@ bool VkContext::replace_surface(ANativeWindow* window) {
 #endif
 }
 
-bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result) {
+bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_result,
+                        int64_t desired_present_ns) {
     if (swapchain_ == VK_NULL_HANDLE) {
         if (out_result) *out_result = VK_ERROR_OUT_OF_DATE_KHR;
         return false;
@@ -1205,14 +1465,19 @@ bool VkContext::present(uint32_t image_idx, VkSemaphore wait_sem, VkResult* out_
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &image_idx;
-    // Every present carries an id (no desired time: the pacer decides when to call), so its time on screen can be
-    // read back afterwards.
+    // Every present carries an id (no desired time by default: the pacer decides when to call), so its time
+    // on screen can be read back afterwards. FG-paced presents pass the slot target as the desired time:
+    // the driver then holds the image until that time instead of showing it the moment the queue drains.
+    // A desired time in the past or 0 means "present at the next opportunity" — harmless if the pacer was
+    // cut short by a flush. VK_EXT_present_timing is exposed by the driver but NOT used: only
+    // VK_GOOGLE_display_timing is enabled (see the device-extension list above).
     VkPresentTimeGOOGLE ptime{0, 0};
     VkPresentTimesInfoGOOGLE ptimes{VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
     const int64_t call_ns = steady_ns();
     if (has_display_timing_) {
         ptime.presentID = ++dt_present_id_;
         if (ptime.presentID == 0) ptime.presentID = ++dt_present_id_;  // 0 after a wrap-around: not a valid id here
+        if (desired_present_ns > 0) ptime.desiredPresentTime = desired_present_ns;
         ptimes.swapchainCount = 1;
         ptimes.pTimes = &ptime;
         pi.pNext = &ptimes;
@@ -1629,11 +1894,18 @@ bool VkContext::create_buffer(
     mai.memoryTypeIndex = mem_type;
     if (has_bda_) mai.pNext = &flags_info;
 
-    if (alloc_memory(mai, out_buf.memory, kAllocBuffer) != VK_SUCCESS) {
+    // A freed dedicated allocation of the same size / type / flags, if one is cached (issue 3): vkAllocateMemory on
+    // the game thread costs milliseconds while the world streams in.
+    const VkMemoryAllocateFlags ded_flags = has_bda_ ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
+    const bool reused = reuse_dedicated(req.size, mem_type, ded_flags, req.alignment, out_buf.memory);
+    if (!reused && alloc_memory(mai, out_buf.memory, kAllocBuffer) != VK_SUCCESS) {
         vkDestroyBuffer(device_, out_buf.buffer, nullptr);
         out_buf.buffer = VK_NULL_HANDLE;
         return false;
     }
+    out_buf.ded_mem_type = mem_type;
+    out_buf.ded_align = req.alignment;
+    out_buf.ded_flags = ded_flags;
     const VkResult bind_res = vkBindBufferMemory(device_, out_buf.buffer, out_buf.memory, 0);
     void* mapped = nullptr;
     const VkResult map_res = bind_res == VK_SUCCESS && host_visible
@@ -1687,8 +1959,12 @@ void VkContext::destroy_buffer(VkAllocatedBuffer& buf) {
         buf.suballoc = 0;
     }
     if (own_memory) {
-        // On the allocator's thread when it runs: vkFreeMemory of a large allocation takes milliseconds.
-        if (allocator_) {
+        // A dedicated allocation goes back to the recycling cache when it fits (a later one of the same size / type
+        // reuses it without a vkAllocateMemory on the game thread); otherwise it is freed on the allocator's thread
+        // as before: vkFreeMemory of a large allocation takes milliseconds.
+        if (buf.ded_mem_type != UINT32_MAX) {
+            recycle_dedicated(buf.memory, bytes, buf.ded_mem_type, buf.ded_flags, buf.ded_align, kAllocBuffer);
+        } else if (allocator_) {
             allocator_->queue_free(buf.memory, bytes, kAllocBuffer);
         } else {
             free_memory(buf.memory, bytes, kAllocBuffer);
@@ -1728,6 +2004,85 @@ void VkContext::free_device_memory(VkDeviceMemory mem, VkDeviceSize bytes, uint8
     free_memory(mem, bytes, static_cast<AllocKind>(kind < kAllocKinds ? kind : kAllocBlock));
 }
 
+// Dedicated recycling cache (issue 3): at most this much freed dedicated memory is held for reuse. 64 MiB is under
+// 1% of the PSS the game was killed at (7.7-8.8 GiB, log 124430), and trim_memory() drains it all on memory pressure.
+constexpr VkDeviceSize kDedicatedCacheMaxBytes = 64ULL << 20;
+constexpr size_t kDedicatedCacheMaxEntries = 32;
+
+bool VkContext::reuse_dedicated(VkDeviceSize size, uint32_t mem_type, VkMemoryAllocateFlags flags,
+                                VkDeviceSize alignment, VkDeviceMemory& out) {
+    out = VK_NULL_HANDLE;
+    if (device_ == VK_NULL_HANDLE || size == 0) return false;
+    std::lock_guard lk(dedicated_mtx_);
+    for (size_t i = 0; i < dedicated_cache_.size(); ++i) {
+        const DedicatedCached& c = dedicated_cache_[i];
+        // Exact size / type / flags, and the new object must not need stricter alignment than the block was made for.
+        if (c.size == size && c.mem_type == mem_type && c.flags == flags && alignment <= c.alignment) {
+            out = c.mem;
+            dedicated_cached_bytes_ -= c.size;
+            dedicated_cache_[i] = dedicated_cache_.back();
+            dedicated_cache_.pop_back();
+            dedicated_reused_.fetch_add(1, std::memory_order_relaxed);
+            dedicated_reused_bytes_.fetch_add(size, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
+void VkContext::recycle_dedicated(VkDeviceMemory mem, VkDeviceSize size, uint32_t mem_type,
+                                  VkMemoryAllocateFlags flags, VkDeviceSize alignment, uint8_t kind) {
+    if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    bool keep = false;
+    {
+        std::lock_guard lk(dedicated_mtx_);
+        if (size != 0 && dedicated_cache_.size() < kDedicatedCacheMaxEntries &&
+            dedicated_cached_bytes_ + size <= kDedicatedCacheMaxBytes) {
+            dedicated_cache_.push_back({mem, size, mem_type, flags, alignment, kind});
+            dedicated_cached_bytes_ += size;
+            dedicated_recycled_.fetch_add(1, std::memory_order_relaxed);
+            keep = true;
+        }
+    }
+    if (keep) return;
+    // Cache full (or a zero size): freed as before, on the allocator's thread when it runs.
+    dedicated_dropped_.fetch_add(1, std::memory_order_relaxed);
+    if (allocator_) {
+        allocator_->queue_free(mem, size, kind);
+    } else {
+        free_memory(mem, size, static_cast<AllocKind>(kind < kAllocKinds ? kind : kAllocBlock));
+    }
+}
+
+void VkContext::drain_dedicated_cache() {
+    std::vector<DedicatedCached> gone;
+    {
+        std::lock_guard lk(dedicated_mtx_);
+        gone.swap(dedicated_cache_);
+        dedicated_cached_bytes_ = 0;
+    }
+    // Freed as before (on the allocator's thread when it runs): vkFreeMemory of a large allocation takes milliseconds.
+    for (const DedicatedCached& c : gone) {
+        if (allocator_) {
+            allocator_->queue_free(c.mem, c.size, c.kind);
+        } else {
+            free_memory(c.mem, c.size, static_cast<AllocKind>(c.kind < kAllocKinds ? c.kind : kAllocBlock));
+        }
+    }
+}
+
+VkContext::DedicatedCacheStats VkContext::dedicated_cache_stats() const {
+    DedicatedCacheStats s;
+    s.reused = dedicated_reused_.load(std::memory_order_relaxed);
+    s.reused_bytes = dedicated_reused_bytes_.load(std::memory_order_relaxed);
+    s.recycled = dedicated_recycled_.load(std::memory_order_relaxed);
+    s.dropped = dedicated_dropped_.load(std::memory_order_relaxed);
+    std::lock_guard lk(dedicated_mtx_);
+    s.held_bytes = dedicated_cached_bytes_;
+    s.entries = dedicated_cache_.size();
+    return s;
+}
+
 void VkContext::mark_background_alloc_thread() { t_background_alloc = true; }
 
 bool VkContext::suballoc_range(uint64_t handle, VkBuffer& whole, VkDeviceSize& offset, VkDeviceSize& size) const {
@@ -1755,11 +2110,107 @@ void* VkContext::map_lazily(VkAllocatedBuffer& buf) {
 
 void VkContext::trim_memory() {
     if (allocator_) allocator_->trim();
+    drain_dedicated_cache();  // freed dedicated memory the cache held goes back (on the allocator's thread)
+    drain_heap_slabs();       // fully empty heap slabs go back now (memory pressure)
 }
 
-bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out) {
+// --- Heap slab reserve (0.1.303, heap) -----------------------------------------------------------
+// Slices are 64 KiB aligned and their sizes rounded up to 64 KiB, so every offset in a slab is a multiple of
+// kHeapSlabAlign and any resource alignment up to that is satisfied by the slice base. The free list is a
+// coalesced offset -> length map, like heapmem's Block::free.
+namespace {
+constexpr int64_t kHeapSlabIdleNs = 4'000'000'000LL;  // an empty slab older than this is freed by the tick
+
+VkDeviceSize slab_round_up(VkDeviceSize v, VkDeviceSize a) { return a > 1 ? (v + a - 1) / a * a : v; }
+
+bool slab_take_range(std::map<VkDeviceSize, VkDeviceSize>& free, VkDeviceSize size, VkDeviceSize& off) {
+    for (auto it = free.begin(); it != free.end(); ++it) {
+        if (it->second < size) continue;
+        off = it->first;
+        if (it->second == size) {
+            free.erase(it);
+        } else {
+            const VkDeviceSize rest = it->first + size, len = it->second - size;
+            free.erase(it);
+            free[rest] = len;
+        }
+        return true;
+    }
+    return false;
+}
+
+void slab_give_range(std::map<VkDeviceSize, VkDeviceSize>& free, VkDeviceSize off, VkDeviceSize size) {
+    VkDeviceSize begin = off, end = off + size;
+    auto next = free.lower_bound(off);
+    const bool overlaps_next = next != free.end() && next->first < end;
+    const bool overlaps_prev = next != free.begin() && std::prev(next)->first + std::prev(next)->second > begin;
+    if (overlaps_next || overlaps_prev || end > VkContext::kHeapSlabSize) {
+        static std::atomic<uint32_t> s_logged{0};
+        if (s_logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+            CYP_LOGE(kTag, "Heap slabs: slice +0x%llx (%llu B) is already free (or past the slab); left as it is",
+                     static_cast<unsigned long long>(off), static_cast<unsigned long long>(size));
+        }
+        return;
+    }
+    if (next != free.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == begin) {
+            begin = prev->first;
+            free.erase(prev);
+        }
+    }
+    if (next != free.end() && next->first == end) {
+        end = next->first + next->second;
+        free.erase(next);
+    }
+    free[begin] = end - begin;
+}
+}  // namespace
+
+bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& out, VkDeviceSize& out_base,
+                               bool& out_slab, VkDeviceSize align) {
     out = VK_NULL_HANDLE;
+    out_base = 0;
+    out_slab = false;
     if (device_ == VK_NULL_HANDLE || size == 0 || mem_type >= mem_props_.memoryTypeCount) return false;
+    const VkDeviceSize rounded = slab_round_up(size, kHeapSlabAlign);
+    if (size <= kHeapSlabSize && align <= kHeapSlabAlign) {
+        // A slice of a slab of this type first (no driver call on the asking thread).
+        {
+            std::lock_guard lk(heap_slab_mtx_);
+            for (auto& s : heap_slabs_) {
+                if (s->type != mem_type) continue;
+                VkDeviceSize off = 0;
+                if (!slab_take_range(s->free, rounded, off)) continue;
+                s->empty_since_ns = 0;
+                out = s->mem;
+                out_base = off;
+                out_slab = true;
+                heap_slab_carved_.fetch_add(1, std::memory_order_relaxed);
+                heap_slab_carved_bytes_.fetch_add(size, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        // Dry: grow by one slab (bounded), then carve from it. Another thread may have taken it meanwhile;
+        // the direct allocation below still serves the request.
+        if (grow_heap_slab(mem_type)) {
+            std::lock_guard lk(heap_slab_mtx_);
+            for (auto& s : heap_slabs_) {
+                if (s->type != mem_type) continue;
+                VkDeviceSize off = 0;
+                if (!slab_take_range(s->free, rounded, off)) continue;
+                s->empty_since_ns = 0;
+                out = s->mem;
+                out_base = off;
+                out_slab = true;
+                heap_slab_carved_.fetch_add(1, std::memory_order_relaxed);
+                heap_slab_carved_bytes_.fetch_add(size, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+    // The old path: a VkDeviceMemory of its own (too big for a slab, too aligned, at the cap, or a slab
+    // allocation failed). A slab never fails an allocation this path would have served.
     VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
     flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
@@ -1770,26 +2221,210 @@ bool VkContext::allocate_block(VkDeviceSize size, uint32_t mem_type, VkDeviceMem
         out = VK_NULL_HANDLE;
         return false;
     }
+    heap_slab_direct_.fetch_add(1, std::memory_order_relaxed);
+    heap_slab_direct_bytes_.fetch_add(size, std::memory_order_relaxed);
     mem_heaps_.fetch_add(size, std::memory_order_relaxed);
     return true;
 }
 
-void* VkContext::map_block(VkDeviceMemory mem, VkDeviceSize size) {
+// One more slab for a memory type: the vkAllocateMemory happens outside heap_slab_mtx_ (it can take tens of ms),
+// and the cap is re-checked on insert, so two threads growing at once cannot push a type past it.
+bool VkContext::grow_heap_slab(uint32_t mem_type) {
+    if (device_ == VK_NULL_HANDLE || mem_type >= mem_props_.memoryTypeCount) return false;
+    {
+        std::lock_guard lk(heap_slab_mtx_);
+        uint32_t have = 0;
+        for (auto& s : heap_slabs_) {
+            if (s->type == mem_type) ++have;
+        }
+        if (have >= kHeapSlabMaxPerType) return false;
+    }
+    VkMemoryAllocateFlagsInfo flags_info{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = kHeapSlabSize;
+    mai.memoryTypeIndex = mem_type;
+    if (has_bda_) mai.pNext = &flags_info;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    if (alloc_memory(mai, mem, kAllocBlock) != VK_SUCCESS) return false;
+    bool kept = false;
+    {
+        std::lock_guard lk(heap_slab_mtx_);
+        uint32_t have = 0;
+        for (auto& s : heap_slabs_) {
+            if (s->type == mem_type) ++have;
+        }
+        if (have < kHeapSlabMaxPerType) {
+            auto slab = std::make_unique<HeapSlab>();
+            slab->mem = mem;
+            slab->type = mem_type;
+            slab->free[0] = kHeapSlabSize;
+            heap_slabs_.push_back(std::move(slab));
+            kept = true;
+        }
+    }
+    if (!kept) {
+        free_memory(mem, kHeapSlabSize, kAllocBlock);
+        return false;
+    }
+    mem_heaps_.fetch_add(kHeapSlabSize, std::memory_order_relaxed);
+    heap_slab_grown_.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
+void* VkContext::map_block(VkDeviceMemory mem, VkDeviceSize size, VkDeviceSize base) {
     if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return nullptr;
+    {
+        std::lock_guard lk(heap_slab_mtx_);
+        for (auto& s : heap_slabs_) {
+            if (s->mem != mem) continue;
+            // A slab is mapped once, whole, and shared by its blocks (each block's pointer is the slab's + base).
+            // The mapping stays until the slab is drained; mapped_refs only feeds the per-block mapped accounting.
+            if (!s->mapped) {
+                void* p = nullptr;
+                if (vkMapMemory(device_, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return nullptr;
+                s->mapped = p;
+            }
+            ++s->mapped_refs;
+            mem_heaps_mapped_.fetch_add(size, std::memory_order_relaxed);
+            return static_cast<uint8_t*>(s->mapped) + base;
+        }
+    }
     void* p = nullptr;
     if (vkMapMemory(device_, mem, 0, VK_WHOLE_SIZE, 0, &p) != VK_SUCCESS) return nullptr;
     mem_heaps_mapped_.fetch_add(size, std::memory_order_relaxed);
     return p;
 }
 
-void VkContext::free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped) {
+void VkContext::free_block(VkDeviceMemory mem, VkDeviceSize size, bool mapped, VkDeviceSize base) {
     if (device_ == VK_NULL_HANDLE || mem == VK_NULL_HANDLE) return;
+    {
+        std::lock_guard lk(heap_slab_mtx_);
+        for (auto& s : heap_slabs_) {
+            if (s->mem != mem) continue;
+            if (mapped) {
+                if (s->mapped_refs) --s->mapped_refs;
+                mem_heaps_mapped_.fetch_sub(size, std::memory_order_relaxed);
+            }
+            slab_give_range(s->free, base, slab_round_up(size, kHeapSlabAlign));
+            if (s->free.size() == 1 && s->free.begin()->first == 0 &&
+                s->free.begin()->second == kHeapSlabSize && s->empty_since_ns == 0) {
+                s->empty_since_ns = steady_ns();
+            }
+            return;  // the slice is back in the reserve; no driver call (mem_heaps_ already counts the slab)
+        }
+    }
     if (mapped) {
         vkUnmapMemory(device_, mem);
         mem_heaps_mapped_.fetch_sub(size, std::memory_order_relaxed);
     }
     free_memory(mem, size, kAllocBlock);
     mem_heaps_.fetch_sub(size, std::memory_order_relaxed);
+}
+
+// The reserve thread's tick: keep a free slab ahead of demand for every memory type already in use, and free slabs
+// that stayed fully empty for a while, keeping one spare per type. Runs on cyp-gpu-reserve (GpuAllocator::tick).
+void VkContext::heap_slabs_tick() {
+    if (device_ == VK_NULL_HANDLE) return;
+    std::vector<uint32_t> need_grow;
+    std::vector<std::unique_ptr<HeapSlab>> gone;
+    {
+        std::lock_guard lk(heap_slab_mtx_);
+        std::vector<uint32_t> types;
+        for (auto& s : heap_slabs_) {
+            if (std::find(types.begin(), types.end(), s->type) == types.end()) types.push_back(s->type);
+        }
+        const int64_t now = steady_ns();
+        for (uint32_t t : types) {
+            VkDeviceSize free_bytes = 0;
+            uint32_t count = 0;
+            for (auto& s : heap_slabs_) {
+                if (s->type != t) continue;
+                ++count;
+                for (const auto& [o, l] : s->free) free_bytes += l;
+            }
+            if (free_bytes < kHeapSlabSize && count < kHeapSlabMaxPerType) need_grow.push_back(t);
+            bool spare_kept = false;
+            for (auto it = heap_slabs_.begin(); it != heap_slabs_.end();) {
+                HeapSlab& s = **it;
+                if (s.type != t) {
+                    ++it;
+                    continue;
+                }
+                const bool empty = s.free.size() == 1 && s.free.begin()->first == 0 &&
+                                   s.free.begin()->second == kHeapSlabSize;
+                if (!empty) {
+                    ++it;
+                    continue;
+                }
+                if (!spare_kept) {
+                    spare_kept = true;
+                    ++it;
+                    continue;
+                }
+                if (s.empty_since_ns != 0 && now - s.empty_since_ns < kHeapSlabIdleNs) {
+                    ++it;
+                    continue;
+                }
+                gone.push_back(std::move(*it));
+                it = heap_slabs_.erase(it);
+            }
+        }
+        if (!gone.empty()) {
+            mem_heaps_.fetch_sub(gone.size() * kHeapSlabSize, std::memory_order_relaxed);
+            heap_slab_drained_.fetch_add(gone.size(), std::memory_order_relaxed);
+        }
+    }
+    for (auto& s : gone) {
+        if (s->mapped) vkUnmapMemory(device_, s->mem);
+        free_memory(s->mem, kHeapSlabSize, kAllocBlock);
+    }
+    for (uint32_t t : need_grow) grow_heap_slab(t);  // one slab per dry type per tick, on this thread
+}
+
+// Memory pressure / shutdown: free every fully empty slab now (a slab with live slices keeps its memory; the
+// device frees it). Called with the device idle on shutdown, and on trim_memory().
+void VkContext::drain_heap_slabs() {
+    std::vector<std::unique_ptr<HeapSlab>> gone;
+    {
+        std::lock_guard lk(heap_slab_mtx_);
+        for (auto it = heap_slabs_.begin(); it != heap_slabs_.end();) {
+            HeapSlab& s = **it;
+            const bool empty = s.free.size() == 1 && s.free.begin()->first == 0 &&
+                               s.free.begin()->second == kHeapSlabSize;
+            if (!empty) {
+                ++it;
+                continue;
+            }
+            gone.push_back(std::move(*it));
+            it = heap_slabs_.erase(it);
+        }
+        if (!gone.empty()) {
+            mem_heaps_.fetch_sub(gone.size() * kHeapSlabSize, std::memory_order_relaxed);
+            heap_slab_drained_.fetch_add(gone.size(), std::memory_order_relaxed);
+        }
+    }
+    for (auto& s : gone) {
+        if (s->mapped) vkUnmapMemory(device_, s->mem);
+        free_memory(s->mem, kHeapSlabSize, kAllocBlock);
+    }
+}
+
+VkContext::HeapSlabStats VkContext::heap_slab_stats() const {
+    HeapSlabStats s;
+    s.carved = heap_slab_carved_.load(std::memory_order_relaxed);
+    s.carved_bytes = heap_slab_carved_bytes_.load(std::memory_order_relaxed);
+    s.direct = heap_slab_direct_.load(std::memory_order_relaxed);
+    s.direct_bytes = heap_slab_direct_bytes_.load(std::memory_order_relaxed);
+    s.grown = heap_slab_grown_.load(std::memory_order_relaxed);
+    s.drained = heap_slab_drained_.load(std::memory_order_relaxed);
+    std::lock_guard lk(heap_slab_mtx_);
+    s.slabs = heap_slabs_.size();
+    s.slab_bytes = heap_slabs_.size() * kHeapSlabSize;
+    for (const auto& slab : heap_slabs_) {
+        for (const auto& [o, l] : slab->free) s.free_bytes += l;
+    }
+    return s;
 }
 
 std::string VkContext::pipeline_executable_stats(VkPipeline pipe) {
@@ -1898,6 +2533,7 @@ std::vector<VkContext::ExecutableIr> VkContext::pipeline_executable_ir(VkPipelin
 
 std::vector<uint64_t> VkContext::log_device_fault() {
     std::vector<uint64_t> out;
+    std::lock_guard lock(device_fault_mtx_);  // the 1 Hz poll (query_device_fault_quiet) runs on another thread
     if (!has_device_fault_ || device_ == VK_NULL_HANDLE) {
         CYP_LOGW(kTag, "Device fault report unavailable (VK_EXT_device_fault not enabled)");
         return out;
@@ -1936,6 +2572,80 @@ std::vector<uint64_t> VkContext::log_device_fault() {
                  static_cast<unsigned long long>(vendors[i].vendorFaultData));
     }
     return out;
+}
+
+// Same query as log_device_fault(), but silent: the 1 Hz poll (poll_device_fault_once, metal_runtime_diag_gpu.inl)
+// asks whether a new fault address appeared since the last poll, without spamming the log. Serialized against
+// log_device_fault() by device_fault_mtx_: both call vkGetDeviceFaultInfoEXT, and the poll runs on the stall
+// sampler thread while log_device_fault() runs on submit/completion threads.
+// PROVEN (0.1.305 log, 2026-12-09): on this driver the query is one-shot per run — it keeps reporting the FIRST
+// fault (0x200001c0) and never surfaces later fault sites (438 kernel faults, 22 distinct addresses, the poll saw
+// one). Attribution therefore also runs on the stall / slow-fence dump paths, which fire on timing, not on the query.
+std::vector<uint64_t> VkContext::query_device_fault_quiet() {
+    std::vector<uint64_t> out;
+    if (!has_device_fault_ || device_ == VK_NULL_HANDLE) return out;
+    std::lock_guard lock(device_fault_mtx_);
+    auto get_info = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vkGetDeviceProcAddr(device_, "vkGetDeviceFaultInfoEXT"));
+    if (!get_info) return out;
+    VkDeviceFaultCountsEXT counts{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (get_info(device_, &counts, nullptr) != VK_SUCCESS) return out;
+    std::vector<VkDeviceFaultAddressInfoEXT> addrs(counts.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+    counts.vendorBinarySize = 0;
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = addrs.empty() ? nullptr : addrs.data();
+    info.pVendorInfos = vendors.empty() ? nullptr : vendors.data();
+    if (get_info(device_, &counts, &info) != VK_SUCCESS) return out;
+    for (uint32_t i = 0; i < counts.addressInfoCount && i < addrs.size(); ++i) {
+        if (addrs[i].reportedAddress != 0) out.push_back(addrs[i].reportedAddress);
+    }
+    return out;
+}
+
+// VK_EXT_device_address_binding_report (0.1.306): the image / device-memory address registry. The messenger
+// callback (address_binding_message, above) forwards every BIND/UNBIND here. Lock-only: one map operation under
+// image_range_mtx_, no logging on this path (a BIND per image creation would flood the log), no second lock —
+// the callback runs on a driver thread and must never re-enter the driver or the runtime's other locks.
+void VkContext::note_address_binding(uint64_t base, uint64_t size, uint64_t object, uint32_t object_type,
+                                     bool internal, bool bind) {
+    if (!base || !size) return;
+    std::lock_guard lock(image_range_mtx_);
+    if (bind) {
+        image_ranges_[base] = {size, object, object_type, internal};
+        image_bind_events_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        image_ranges_.erase(base);
+        image_unbind_events_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+VkContext::ImageRangeHit VkContext::describe_image_address(uint64_t addr) {
+    ImageRangeHit out;
+    std::lock_guard lock(image_range_mtx_);
+    auto it = image_ranges_.upper_bound(addr);
+    if (it == image_ranges_.begin()) return out;
+    --it;
+    if (addr >= it->first + it->second.size) return out;
+    out.hit = true;
+    out.base = it->first;
+    out.size = it->second.size;
+    out.off = addr - it->first;
+    out.object = it->second.object;
+    out.object_type = it->second.object_type;
+    out.internal = it->second.internal;
+    return out;
+}
+
+void VkContext::image_range_counts(uint64_t& ranges, uint64_t& images, uint64_t& memory) {
+    std::lock_guard lock(image_range_mtx_);
+    ranges = image_ranges_.size();
+    images = 0;
+    memory = 0;
+    for (const auto& [base, r] : image_ranges_) {
+        (void)base;
+        if (r.object_type == VK_OBJECT_TYPE_IMAGE) ++images;
+        else if (r.object_type == VK_OBJECT_TYPE_DEVICE_MEMORY) ++memory;
+    }
 }
 
 std::vector<VkFormat> reinterpret_view_formats(VkFormat f) {
@@ -2015,6 +2725,9 @@ bool VkContext::create_image(
         case VK_FORMAT_BC3_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC3_SRGB_BLOCK; break;
         case VK_FORMAT_BC7_SRGB_BLOCK: view_formats[1] = VK_FORMAT_BC7_UNORM_BLOCK; break;
         case VK_FORMAT_BC7_UNORM_BLOCK: view_formats[1] = VK_FORMAT_BC7_SRGB_BLOCK; break;
+        // 0.1.308: the ASTC formats transcoded BC textures are created in (same sRGB/UNORM twin rule).
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; break;
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK: view_formats[1] = VK_FORMAT_ASTC_4x4_SRGB_BLOCK; break;
         default: break;
     }
     VkImageFormatListCreateInfo fmt_list{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
@@ -2102,13 +2815,19 @@ bool VkContext::create_image(
         VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         mai.allocationSize = req.size;
         mai.memoryTypeIndex = mem_type;
-        if (alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
+        // A freed dedicated allocation of the same size / type, if one is cached (issue 3): vkAllocateMemory on the
+        // game thread costs milliseconds while the world streams in.
+        const bool reused = reuse_dedicated(req.size, mem_type, 0, req.alignment, out_img.memory);
+        if (!reused && alloc_memory(mai, out_img.memory, kAllocImage) != VK_SUCCESS) {
             vkDestroyImage(device_, out_img.image, nullptr);
             out_img.image = VK_NULL_HANDLE;
             return false;
         }
         vkBindImageMemory(device_, out_img.image, out_img.memory, 0);
         out_img.alloc_bytes = req.size;
+        out_img.ded_mem_type = mem_type;
+        out_img.ded_align = req.alignment;
+        out_img.ded_flags = 0;
         mem_images_.fetch_add(req.size, std::memory_order_relaxed);
     }
 
@@ -2163,8 +2882,12 @@ void VkContext::destroy_image(VkAllocatedImage& img) {
             mem_images_.fetch_sub(img.alloc_bytes, std::memory_order_relaxed);
             img.alloc_bytes = 0;
         }
-        // On the allocator's thread when it runs: vkFreeMemory of a large image takes milliseconds.
-        if (allocator_) {
+        // A dedicated allocation goes back to the recycling cache when it fits (a later one of the same size / type
+        // reuses it without a vkAllocateMemory on the game thread); otherwise it is freed on the allocator's thread
+        // as before: vkFreeMemory of a large image takes milliseconds.
+        if (img.ded_mem_type != UINT32_MAX) {
+            recycle_dedicated(img.memory, freed_bytes, img.ded_mem_type, img.ded_flags, img.ded_align, kAllocImage);
+        } else if (allocator_) {
             allocator_->queue_free(img.memory, freed_bytes, kAllocImage);
         } else {
             free_memory(img.memory, freed_bytes, kAllocImage);
