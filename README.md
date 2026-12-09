@@ -36,11 +36,23 @@ All Snapdragon / Adreno / Turnip / KGSL / SGSR2 code has been removed in favor o
 - Tightened `[8 GiB, 512 GiB)` BDA pointer guard and signed GEP offset handling (`kShaderCacheVersion = 48`).
 - `VK_KHR_push_descriptor` UBO constant buffers, `VK_EXT_load_store_op_none` TBDR tile load/writeback skipping, and pinned low-memory Global Illumination overrides.
 
+### Progress in 0.1.301–0.1.308 (December 2026, tested on the 15T Pro)
+
+- **Lossy BC → ASTC 4×4 transcode** (0.1.308): BC1/2/3/7 textures are re-encoded to ASTC at upload and cached on disk — 65,536 textures transcoded in one benchmark run, ~2 GB saved versus the RGBA decode, load-in visibly faster on the second run. BC4/BC5/BC6H stay exact. Kill switch: marker file `cyport_no_astc_transcode`.
+- **Driver selector** (0.1.304): the launcher's GRAPHICS tab lists the system driver and any installed adrenotools driver `.zip` (PanVK tested — it loads and runs the menu at 45 fps, then loses the device, so the system Arm driver stays the default).
+- **LSFG frame generation works** (0.1.303): with the player's own `Lossless.dll`, LSFG x2 doubles displayed fps in good stretches. The game's own **FSR 3 frame generation arms but produces zero frames** — no port-side fix is known.
+- **Fault attribution** (0.1.305–0.1.306): GPU breadcrumbs record per-draw and per-dispatch buffers, and the device reports image GPU addresses, so a fault can be traced to the draw, dispatch or image that held the bad pointer. Still under investigation: the faults seen so far are wild pointers computed inside shaders (for example the float 1.0 used as an address), not buffers handed to any draw.
+- **Known issues:** the in-game benchmark still collapses late in the run (fault storm + swapchain recreate storm, GPU starved waiting for work); textures stream in slowly on the first run; the 2/2/2 mip floor and 5 s resource cache come from the game's low-memory mode and cannot be raised on this phone.
+
 ## Credits
 
 - **Original project:** [CyPort-Android](https://github.com/K1rAQu/CyPort-Android) by K1rAQu — the Mach-O loader, Darwin/ObjC runtime, Metal → Vulkan layer, AIR → SPIR-V translator, and Android launcher.
 - **Inspiration & reference:** [CyPort](https://github.com/Thijs2004/CyPort) by Thijs2004.
 - **Third-party libraries & notices:** See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- [Bannerlator](https://github.com/The412Banner/bannerlator) and the projects behind it (lsfg-vk, Winlator, WinNative, Eden), for the LSFG engine port.
+- [DXVK](https://github.com/doitsujin/dxvk), whose DXBC → SPIR-V translator the LSFG engine uses.
+- AMD [FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) and Qualcomm [Snapdragon GSR](https://github.com/SnapdragonStudios/snapdragon-gsr), for the upscalers.
+- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (Turnip / PanVK / ir3) and [libadrenotools](https://github.com/bylaws/libadrenotools), as references for the GPU and driver loading.
 
 ## Features
 
@@ -58,7 +70,7 @@ All Snapdragon / Adreno / Turnip / KGSL / SGSR2 code has been removed in favor o
 - In-game overlay: HUD (FPS, temperatures, CPU / GPU / RAM load), per-group graphics presets, upscaler, frame
   generation, FPS limit, CPU core selection, low latency, Android ADPF hints.
 - On-screen gamepad, plus USB / Bluetooth controllers.
-- An offline GOG Galaxy shim, so the game and its DLC start without the GOG client.
+- An offline GameServices shim, so the game and its DLC start without the GOG client or App Store services.
 - English interface by default, Russian available (the EN / RU switch at the top of the launcher).
 
 ## Requirements
@@ -66,14 +78,14 @@ All Snapdragon / Adreno / Turnip / KGSL / SGSR2 code has been removed in favor o
 **Phone**
 
 - Android 12 or newer (API 31+), 64-bit ARM (arm64-v8a).
-- A Snapdragon SoC with an Adreno GPU. This is the only tested hardware.
+- An Arm Mali GPU — tested on the Xiaomi 15T Pro (MediaTek Dimensity 9400+, Mali-G925-Immortalis MC12). Snapdragon / Adreno is untested on this fork.
 - RAM: 12 GB is the only tested size. The launcher can tell the game that the phone has less (SYSTEM tab, "Memory for
   the game"), in case the system closes it for lack of memory.
 - Free storage for the installed game, plus room for the shader cache.
 
 **Game files** (yours)
 
-- *Cyberpunk 2077* for **macOS, version 2.5** (the GOG release), optionally with *Phantom Liberty*. The launcher
+- *Cyberpunk 2077* for **macOS, version 2.5.0, build 5814786** (Mac App Store or GOG release), optionally with *Phantom Liberty*. The launcher
   needs the installed game folder: the folder that contains `Cyberpunk2077.app`. This project has no installer for the
   `.pkg` files. Install the game the way you normally would and copy that folder to the phone.
 - Default location on the phone: `/sdcard/cyport-mali/game`. Another folder can be chosen on the **SYSTEM** tab.
@@ -83,7 +95,7 @@ All Snapdragon / Adreno / Turnip / KGSL / SGSR2 code has been removed in favor o
 - `Lossless.dll` from your own installation of [Lossless Scaling](https://store.steampowered.com/app/993090/)
   (Steam), for LSFG frame generation. Choose it on the launcher's **GRAPHICS** tab. It is copied into the app's
   private storage and never leaves the phone. The game's MetalFX frame generation works without it.
-- Vulkan driver packages (Mesa Turnip builds in the adrenotools `.zip` format), installed on the **GRAPHICS** tab.
+- Vulkan driver packages in the adrenotools `.zip` format (for example Mesa PanVK for Mali), installed on the **GRAPHICS** tab. The system Arm driver is the default; PanVK is experimental.
 
 ## Install and run
 
@@ -124,17 +136,17 @@ Linux / macOS (Python 3.9+ must be on `PATH`):
 ./build.sh
 ```
 
-The APK is written to `work/CyPort-Android.apk`.
+The APK is written to `work/cyport-mali.apk`.
 
 ### Modes
 
 | Command | What it does |
 |---|---|
-| `build.bat` / `./build.sh` | Build `work/CyPort-Android.apk` |
+| `build.bat` / `./build.sh` | Build `work/cyport-mali.apk` |
 | `build.bat install` | Build, install over USB (`adb`, USB debugging on) and start the launcher |
 | `build.bat deps` | Only check and download the toolchain |
 | `build.bat clean` | Rebuild every native object (drop the object cache) |
-| `build.bat ludashi` | Also build `work/CyPort-Android-ludashi.apk`, install both and start that one |
+| `build.bat ludashi` | Also build `work/cyport-mali-ludashi.apk`, install both and start that one |
 
 The `ludashi` variant is the same app under the package name `com.ludashi.benchmark` (label "CyPort LD"). Some vendor
 firmwares lift their performance limits for known benchmark packages. It installs next to the normal app.
@@ -194,17 +206,5 @@ CyPort-Android is an unofficial fan project. It is not affiliated with, endorsed
 CD PROJEKT S.A., GOG, Apple, Valve, the developers of Lossless Scaling, Qualcomm, AMD or Google. *Cyberpunk 2077* and
 *Phantom Liberty* are trademarks of CD PROJEKT S.A. Other names are trademarks of their respective owners.
 
-The project contains no game code or assets. It is meant for people who own the game and want to play it on their own
+The project contains no game code, assets, or files, and provides none. It is meant for people who own the game and want to play it on their own
 device. Use it at your own risk: it can make the phone very hot, and custom GPU drivers can be unstable.
-
-## Credits
-
-- [CyPort](https://github.com/Thijs2004/CyPort) by Thijs Mussig, the iOS port that showed this was possible and served
-  as the specification.
-- [Bannerlator](https://github.com/The412Banner/bannerlator) and the projects behind it (lsfg-vk, Winlator,
-  WinNative, Eden), for the LSFG engine port.
-- [DXVK](https://github.com/doitsujin/dxvk), whose DXBC → SPIR-V translator the LSFG engine uses.
-- AMD [FidelityFX FSR 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) and Qualcomm
-  [Snapdragon GSR](https://github.com/SnapdragonStudios/snapdragon-gsr), for the upscalers.
-- [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (Turnip / ir3) and
-  [libadrenotools](https://github.com/bylaws/libadrenotools), as references for the GPU and driver loading.
