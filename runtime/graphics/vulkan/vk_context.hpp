@@ -53,6 +53,15 @@ struct VkAllocatedBuffer {
     uint32_t ded_mem_type = UINT32_MAX;
     VkDeviceSize ded_align = 0;
     VkMemoryAllocateFlags ded_flags = 0;
+    // Non-coherent HOST_CACHED memory (0.1.311 task 3): the memory type this buffer's bytes live in is not
+    // host-coherent (Mali type 1), so CPU writes need vkFlushMappedMemoryRanges before the GPU reads them and
+    // GPU writes need vkInvalidateMappedMemoryRanges before the CPU reads them. backing_* locate the buffer's
+    // bytes in their VkDeviceMemory (its own allocation, a GpuAllocator block, or a heap block). is_coherent
+    // is true for the old coherent types, which need no maintenance calls.
+    bool is_coherent = true;
+    VkDeviceMemory backing_memory = VK_NULL_HANDLE;
+    VkDeviceSize backing_offset = 0;
+    VkDeviceSize backing_size = 0;  // the buffer's range in that memory (granule-rounded for sub-allocated / placed)
 };
 
 struct VkAllocatedImage {
@@ -279,6 +288,31 @@ public:
     void end_one_time_commands(VkCommandBuffer cmd);
 
     uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags props) const;
+
+    // CPU-cached memory (0.1.311 task 3): the memory type Shared / Managed buffers with the default cache
+    // mode take, in priority order: (1) DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT|HOST_CACHED, (2)
+    // DEVICE_LOCAL|HOST_VISIBLE|HOST_CACHED (Mali type 1), (3) HOST_VISIBLE|HOST_CACHED, (4) the coherent
+    // host-visible type (the old behaviour: a device with no HOST_CACHED type behaves exactly as before).
+    // UINT32_MAX when no host-visible type exists at all.
+    uint32_t find_cpu_cached_memory_type(uint32_t type_filter) const;
+    // The type find_cpu_cached_memory_type(~0u) picked at init (-1: none), and whether it is coherent.
+    int32_t cpu_cached_memory_type() const { return cpu_cached_mem_type_; }
+    bool cpu_cached_memory_coherent() const { return cpu_cached_coherent_; }
+    // VkPhysicalDeviceLimits::nonCoherentAtomSize (flush / invalidate ranges are aligned to it).
+    VkDeviceSize non_coherent_atom_size() const { return non_coherent_atom_size_; }
+    // One aligned VkMappedMemoryRange for [offset, offset+size) of a non-coherent allocation. alloc_end is
+    // the allocation's end (0 = unknown: the range may not be aligned past its own end, so the whole memory
+    // is used instead — always valid, and only when the atom exceeds the range granularity). False when
+    // there is nothing to maintain.
+    bool aligned_mapped_range(VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+                              VkDeviceSize alloc_end, VkMappedMemoryRange& out) const;
+    // Flush every live non-coherent mapped buffer in one batched call (CPU writes -> GPU reads). Called
+    // before every vkQueueSubmit; a no-op when nothing is non-coherent.
+    void flush_noncoherent_host_writes();
+    // Invalidate the given (already aligned) ranges in one batched call (GPU writes -> CPU reads).
+    void invalidate_mapped_ranges(const VkMappedMemoryRange* ranges, uint32_t count);
+    // Invalidate every live non-coherent mapped buffer (overflow fallback only: prefer the recorded ranges).
+    void invalidate_all_noncoherent_mapped();
 
     // Device memory currently allocated through create_buffer / create_image, in bytes. On this SoC it is system
     // RAM, and the vendor's memory manager counts it against the app (ColorOS killed the game at about 5.2 GB in
@@ -544,6 +578,29 @@ private:
     std::vector<VkImageView> swapchain_views_;
 
     VkPhysicalDeviceMemoryProperties mem_props_{};
+    int32_t cpu_cached_mem_type_ = -1;  // find_cpu_cached_memory_type(~0u) at init (-1: no host-visible type)
+    bool cpu_cached_coherent_ = true;
+    VkDeviceSize non_coherent_atom_size_ = 1;
+    // Live non-coherent mapped buffers (0.1.311 task 3): the ranges flush_noncoherent_host_writes() covers.
+    // Keyed by VkBuffer handle; a buffer is erased before its memory is freed, and the flush holds the mutex
+    // across the vk call, so no range here can be freed under it.
+    struct NonCoherentRange {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        VkDeviceSize alloc_end = 0;  // 0 = unknown (whole-memory fallback, see aligned_mapped_range)
+    };
+    mutable std::mutex nc_mtx_;
+    std::map<uint64_t, NonCoherentRange> nc_ranges_ CYP_GUARDED_BY(nc_mtx_);
+    std::atomic<uint64_t> nc_flush_calls_{0}, nc_flush_ranges_{0}, nc_invalidate_calls_{0}, nc_invalidate_ranges_{0};
+    // Registers a freshly created non-coherent mapped buffer (and invalidates its range once when asked: it
+    // may hold stale cache lines from a previous owner of the same memory). alloc_end as in
+    // aligned_mapped_range. Erases it on destruction.
+    void note_noncoherent_created(const VkAllocatedBuffer& buf, VkDeviceSize alloc_end, bool invalidate_first);
+    void note_noncoherent_destroyed(const VkAllocatedBuffer& buf);
+    // Flush / invalidate of every registered range, in one batched call (flush_noncoherent_host_writes /
+    // invalidate_all_noncoherent_mapped).
+    void maintain_noncoherent_ranges(bool invalidate);
     bool has_dynamic_rendering_ = false;
     bool has_bda_ = false;
     bool has_astc_ = false;  // 0.1.308: textureCompressionASTC_LDR (lossy BC -> ASTC transcode)

@@ -34,6 +34,10 @@ CypMTLTexture* swapchain_texture_wrapper(uint32_t idx, uint64_t swap_gen) {
 // sits in nextDrawable, where a CAMetalLayer makes its client wait too: the game blocks before it starts a frame, so
 // the limit adds no latency between rendering and showing it. An even frame period is also what frame generation
 // needs to place its frames evenly. A game slower than the limit never sleeps here.
+// The limit's only writer is the activity (GameActivity live.fpsLimit -> CyPortJni.nativeSetFpsLimit -> here):
+// the Kotlin side already knows the cap, so the display-mode choice reads it there (GameActivity
+// pickDisplayModeForCap) and nothing has to come back across JNI. set_fps_limit clamps to 5..240 fps, which the
+// launcher slider (10..120, step 5) never reaches.
 std::atomic<uint32_t> g_fps_limit{0};  // frames per second, 0 = off
 // The present period pace_next_drawable aims at (limit or battery saver, per drawable), 0 = no pacing. ADPF's target
 // (perf_hint::on_present, docs/runtime-audit.md V2).

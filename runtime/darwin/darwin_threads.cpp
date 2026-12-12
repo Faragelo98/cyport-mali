@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -425,8 +426,10 @@ extern "C" int darwin_pthread_attr_getschedparam(const DarwinPthreadAttr* attr, 
 
 // --- Thread policy (runtime audit D4 / D2, thread_policy.hpp) -------------------------------------------------------
 // QoS classes -> Linux nice (darwin_pthread_set_qos_class_self_np, below), the runtime threads' policy (D4a), the
-// big-core affinity experiment (D4b), the CPU count the game is told (D4c) and the staged sched_yield (D2). Kept in
-// this file so it has no link dependency beyond darwin_sync.cpp and the logger (tests/test_darwin builds it so).
+// big-core affinity experiment (D4b: the launcher toggle, with the layout below deciding per SoC whether any cluster
+// is actually "little" — an all-big-core SoC is never restricted), the CPU count the game is told (D4c) and the
+// staged sched_yield (D2, default on since 0.1.311). Kept in this file so it has no link dependency beyond
+// darwin_sync.cpp and the logger (tests/test_darwin builds it so).
 namespace {
 
 std::atomic<uint64_t> g_qos_calls{0}, g_qos_applied{0}, g_qos_failed{0};
@@ -450,9 +453,9 @@ int qos_to_nice(int qos, bool* known) {
 
 // A/B switches (thread_policy.hpp). Written once at start, before the game's threads run; read relaxed.
 std::atomic<bool> g_rt_policy{true};        // D4a, new default
-std::atomic<bool> g_big_affinity{false};    // D4b, experiment
+std::atomic<bool> g_big_affinity{false};    // D4b, launcher toggle (0x1000); the layout below decides per SoC
 std::atomic<int> g_cpu_count_override{0};   // D4c, experiment (0 = system)
-std::atomic<bool> g_staged_yield{false};    // D2, experiment
+std::atomic<bool> g_staged_yield{true};     // D2, default since 0.1.311 (was an experiment, default false)
 
 // 10 us: a deadline sleep of the pacer or the completion thread ends within ~10 us of its deadline instead of up to
 // Android's 50 us foreground default, while wake-ups within the same 10 us can still be merged by the kernel.
@@ -469,8 +472,11 @@ thread_local bool t_big_bound = false;  // this thread carries a big-core bindin
 // --- CPU layout (D4b): core classes from sysfs, read once -----------------------------------------------------------
 struct CpuLayout {
     int cpus = 0;             // cpuN directories present (cpu0 .. cpu(N-1))
-    cpu_set_t big{};          // every core of a faster class than the slowest one (empty with a single class)
+    cpu_set_t big{};          // every core but the slowest class, when that class is a little cluster; every
+                              // readable core when no cluster qualifies as little (an all-big-core SoC)
     int big_count = 0;
+    bool all_big = false;     // 0.1.311: no little cluster found, so affinity restricts nothing (bind skips
+                              // sched_setaffinity and EAS schedules across all cores)
     bool by_khz = true;       // classes by cpuinfo_max_freq; false = by cpu_capacity (the clock files are closed)
     char classes[256] = "";  // "0-1 2.02 GHz, 5-6 2.80 GHz, 2-4 3.01 GHz, 7 3.21 GHz" (slowest first)
     char big_list[64] = "";  // "2-7"
@@ -485,6 +491,61 @@ uint64_t read_sys_u64(const char* path) {
     if (n <= 0) return 0;
     b[n] = '\0';
     return std::strtoull(b, nullptr, 10);
+}
+
+// Known Arm efficiency ("little") cores, by MIDR part number: Cortex-A53 (0xd03), A55 (0xd05), A510 (0xd46),
+// A520 (0xd80). Everything else this runtime has seen on a phone (A7xx, X-series, Kryo/Oryon) is a performance
+// core for this purpose; an unknown part votes "not little" (the clock / capacity tests still apply).
+bool is_efficiency_part(uint32_t part) {
+    switch (part) {
+        case 0xd03: case 0xd05: case 0xd46: case 0xd80: return true;
+        default: return false;
+    }
+}
+
+// "CPU part" values of /proc/cpuinfo, in processor order (0 = missing/unreadable entry). Read once; the fallback
+// when a core's midr_el1 sysfs file cannot be read.
+uint32_t cpuinfo_part(int cpu) {
+    static std::vector<uint32_t> s_parts;
+    static std::once_flag s_once;
+    std::call_once(s_once, [] {
+        const int fd = open("/proc/cpuinfo", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return;
+        std::string text;
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) text.append(buf, static_cast<size_t>(n));
+        close(fd);
+        // "CPU part\t: 0xd80" — arm64 prints one block per processor, in cpu order.
+        size_t pos = 0;
+        while ((pos = text.find("CPU part", pos)) != std::string::npos) {
+            const size_t colon = text.find(':', pos);
+            if (colon == std::string::npos) break;
+            s_parts.push_back(static_cast<uint32_t>(std::strtoull(text.c_str() + colon + 1, nullptr, 0) & 0xFFFu));
+            pos = colon + 1;
+        }
+    });
+    if (cpu < 0 || static_cast<size_t>(cpu) >= s_parts.size()) return 0;
+    return s_parts[cpu];
+}
+
+// MIDR_EL1 part number of one core (0 = unreadable): /sys/.../regs/identification/midr_el1 first
+// (a hex string like "0x410fd480"), /proc/cpuinfo "CPU part" as the fallback. Part = MIDR[15:4].
+uint32_t read_midr_part(int cpu) {
+    char path[128];
+    std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/regs/identification/midr_el1", cpu);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char b[32];
+        const ssize_t n = read(fd, b, sizeof(b) - 1);
+        close(fd);
+        if (n > 0) {
+            b[n] = '\0';
+            const uint64_t midr = std::strtoull(b, nullptr, 0);
+            if (midr != 0) return static_cast<uint32_t>((midr >> 4) & 0xFFFu);
+        }
+    }
+    return cpuinfo_part(cpu);
 }
 
 // "0-1,5" for {0, 1, 5} (sorted input).
@@ -513,42 +574,95 @@ void cpu_set_text(const cpu_set_t& s, char* out, size_t cap) {
 // Classes by maximum clock, as the "Thread scheduling (M2)" log line builds them (cpu_capacity when the cpufreq
 // files cannot be read). Never hard-coded: the phones the game runs on differ (8s Gen 4: 0-1 2.0 GHz, 5-6 2.8 GHz,
 // 2-4 3.0 GHz, 7 3.2 GHz in log 20261201_000213).
+//
+// 0.1.311: the slowest class is "little" ONLY if one of three tests says so — a low clock alone no longer condemns
+// a cluster, so an all-big-core SoC is not misread as big.LITTLE. The tests, on the slowest class:
+//   (1) its cpuinfo_max_freq is under 2.20 GHz;
+//   (2) one of its cores is a known Arm efficiency core (MIDR part: A53/A55/A510/A520, see is_efficiency_part);
+//   (3) its cpu_capacity is under half the fastest core's — but ONLY when the slowest class's core type is
+//       unknown (no MIDR part read for any of its cores). A capacity ratio alone cannot tell a performance
+//       mid-core from a little core: a Cortex-A720 cluster is ~1/3 of an X925's capacity (DMIPS/MHz x clock),
+//       so a bare capacity test would still call the Dimensity 9400/9400+ big.LITTLE. The MIDR part is ground
+//       truth about core type and the capacity is only a proxy, so a known part overrules it; with the part
+//       unreadable (and the clock files closed) the capacity test is the only signal left, as before.
+// If none fires, every readable core counts as big (Dimensity 9400/9400+: 0-3 2.40 GHz, 4-6 3.30 GHz, 7 3.73 GHz —
+// the old code wrongly treated 0-3 as little). A class with no readable key ("unknown") is never big, as before.
 const CpuLayout& cpu_layout() {
     static CpuLayout s_layout;
     static std::once_flag s_once;
     std::call_once(s_once, [] {
         CpuLayout& l = s_layout;
         CPU_ZERO(&l.big);
-        std::vector<std::pair<int, uint64_t>> cpus;  // (cpu, key)
-        char path[96];
+        struct CpuCore {
+            int cpu = 0;
+            uint64_t freq = 0;       // cpuinfo_max_freq, kHz (0 = unreadable)
+            uint64_t capacity = 0;   // cpu_capacity (0 = unreadable)
+            uint32_t part = 0;       // MIDR part number (0 = unreadable)
+        };
+        std::vector<CpuCore> cores;
+        char path[128];
         for (int c = 0; c < 64; ++c) {
             std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", c);
             if (access(path, F_OK) != 0) break;
+            CpuCore core;
+            core.cpu = c;
             std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-            cpus.emplace_back(c, read_sys_u64(path));
+            core.freq = read_sys_u64(path);
+            std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
+            core.capacity = read_sys_u64(path);
+            core.part = read_midr_part(c);
+            cores.push_back(core);
         }
-        l.cpus = static_cast<int>(cpus.size());
-        if (std::all_of(cpus.begin(), cpus.end(), [](const std::pair<int, uint64_t>& p) { return p.second == 0; })) {
-            l.by_khz = false;
-            for (auto& p : cpus) {
-                std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", p.first);
-                p.second = read_sys_u64(path);
-            }
-        }
+        l.cpus = static_cast<int>(cores.size());
+        // Key: max freq when any core reports one, cpu_capacity otherwise (the clock files are closed on some
+        // devices). Unreadable cores (key 0) come first as "unknown": they are never counted as big.
+        l.by_khz = std::any_of(cores.begin(), cores.end(), [](const CpuCore& c) { return c.freq != 0; });
+        auto key_of = [&l](const CpuCore& c) { return l.by_khz ? c.freq : c.capacity; };
         std::vector<uint64_t> keys;
-        for (const auto& p : cpus) {
-            if (p.second != 0) keys.push_back(p.second);
+        for (const auto& c : cores) {
+            if (key_of(c) != 0) keys.push_back(key_of(c));
         }
         std::sort(keys.begin(), keys.end());
         keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        bool slowest_little = false;
+        if (!keys.empty()) {
+            const uint64_t slow_key = keys.front();
+            auto is_slow = [&](const CpuCore& c) { return key_of(c) == slow_key; };
+            if (l.by_khz && slow_key < 2200000ULL) slowest_little = true;  // (1) under 2.20 GHz
+            if (!slowest_little) {                                          // (2) a known efficiency core
+                for (const auto& c : cores) {
+                    if (is_slow(c) && is_efficiency_part(c.part)) {
+                        slowest_little = true;
+                        break;
+                    }
+                }
+            }
+            if (!slowest_little) {  // (3) under half the fastest core's capacity — only when the slowest
+                // class's core type is unknown (no MIDR part read for any of its cores): a known performance
+                // core must not be overruled by the capacity proxy (see the header comment). Either value
+                // unreadable: the test is skipped.
+                const bool slow_part_known = std::any_of(cores.begin(), cores.end(), [&](const CpuCore& c) {
+                    return is_slow(c) && c.part != 0;
+                });
+                if (!slow_part_known) {
+                    uint64_t cap_max = 0, cap_slow = UINT64_MAX;
+                    for (const auto& c : cores) {
+                        if (c.capacity == 0) continue;
+                        cap_max = std::max(cap_max, c.capacity);
+                        if (is_slow(c)) cap_slow = std::min(cap_slow, c.capacity);
+                    }
+                    if (cap_max != 0 && cap_slow != UINT64_MAX && cap_slow * 2 < cap_max) slowest_little = true;
+                }
+            }
+        }
         size_t off = 0;
         const size_t cap = sizeof(l.classes);
         // Unreadable cores (key 0) come first as "unknown": they are never counted as big.
         for (size_t k = 0; k <= keys.size(); ++k) {
             const uint64_t key = (k == 0) ? 0 : keys[k - 1];
             std::vector<int> members;
-            for (const auto& p : cpus) {
-                if (p.second == key) members.push_back(p.first);
+            for (const auto& c : cores) {
+                if (key_of(c) == key) members.push_back(c.cpu);
             }
             if (members.empty()) continue;
             char list[64];
@@ -564,11 +678,13 @@ const CpuLayout& cpu_layout() {
                                   static_cast<unsigned long long>(key));
             }
             if (n > 0 && static_cast<size_t>(n) < cap - off) off += static_cast<size_t>(n);
-            if (key != 0 && key != keys.front()) {
+            // Every readable class but the slowest is big; when the slowest is not a little cluster, it is big too.
+            if (key != 0 && (key != keys.front() || !slowest_little)) {
                 for (int c : members) CPU_SET(c, &l.big);
             }
         }
         l.big_count = CPU_COUNT(&l.big);
+        l.all_big = !slowest_little && l.big_count > 0 && l.big_count == l.cpus;
         cpu_set_text(l.big, l.big_list, sizeof(l.big_list));
     });
     return s_layout;
@@ -615,6 +731,18 @@ void bind_self_to_big(const char* why) {
             CYP_LOGW("CYP_THR", "Big-core affinity (experiment): the process may only use cores %s, none of the big "
                      "cores %s (launcher CPU mask?); '%s' (tid %d, %s) stays unbound (logged once)", base_txt,
                      l.big_list, name, static_cast<int>(tid), why);
+        }
+        return;
+    }
+    if (CPU_EQUAL(&want, &base)) {
+        // 0.1.311: every core the process may use is big (an all-big-core SoC, or a single class) — binding
+        // would change nothing, so no sched_setaffinity: ADPF and Android EAS keep scheduling across all of
+        // them. The thread is left exactly where it was (t_big_bound stays false, so unbind is a no-op too).
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+            CYP_LOGI("CYP_THR", "Big-core affinity (experiment): all %d usable cores are big (%s); '%s' (tid %d, "
+                     "%s) stays unbound so EAS schedules across them (logged once)", CPU_COUNT(&base), l.big_list,
+                     name, static_cast<int>(tid), why);
         }
         return;
     }
@@ -695,19 +823,35 @@ void log_thread_policy_once() {
     if (over > 0) {
         std::snprintf(cpus, sizeof(cpus), "%d (EXPERIMENT override; the system has %ld online)", over, sys);
     } else {
-        std::snprintf(cpus, sizeof(cpus), "%d usable by the process (%ld online; no override)",
-                      device::usable_cpu_count(), sys);
+        // 0.1.311 (D4c): reported_cpu_count() narrows this to the big cores when affinity genuinely restricts
+        // the pool, so the line shows the narrowed number and the usable count it came from.
+        const int told = reported_cpu_count();
+        const int usable = device::usable_cpu_count();
+        if (told < usable) {
+            std::snprintf(cpus, sizeof(cpus), "%d (big-core affinity: %d usable, %ld online; no override)", told,
+                          usable, sys);
+        } else {
+            std::snprintf(cpus, sizeof(cpus), "%d usable by the process (%ld online; no override)", told, sys);
+        }
     }
     CYP_LOGI("CYP_THR", "Thread policy (runtime A/B, audit D4/D2): runtime threads %s | big-core affinity of QoS "
              "user-interactive/initiated threads: %s | CPU count told to the game: %s | sched_yield: %s | QoS classes "
-             "-> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (0.1.303 default)" : "off", cpus,
+             "-> nice: %s", rt, g_big_affinity.load(std::memory_order_relaxed) ? "ON (launcher toggle)" : "off",
+             cpus,
              g_staged_yield.load(std::memory_order_relaxed)
-                 ? "STAGED (experiment): ~300 ns pause x4, then sched_yield to the 64th call in a row, then 50 us sleeps"
+                 ? "STAGED (0.1.311 default): ~300 ns pause x4, then sched_yield to the 64th call in a row, then 50 us sleeps"
                  : "plain (each call is sched_yield)",
              qos ? "on" : "off (cyport_no_qos)");
-    CYP_LOGI("CYP_THR", "CPU layout (%s): %s | big cores (all but the slowest class): %s (%d of %d)",
-             l.by_khz ? "cpuinfo_max_freq" : "cpu_capacity", l.classes[0] ? l.classes : "nothing readable",
-             l.big_count ? l.big_list : "none", l.big_count, l.cpus);
+    if (l.all_big) {
+        // The "big cores: 0-7 (8 of 8)" acceptance shape, kept literal so log parsers match it.
+        CYP_LOGI("CYP_THR", "CPU layout (%s): %s | big cores: %s (%d of %d) (all cores: no little cluster found)",
+                 l.by_khz ? "cpuinfo_max_freq" : "cpu_capacity", l.classes[0] ? l.classes : "nothing readable",
+                 l.big_count ? l.big_list : "none", l.big_count, l.cpus);
+    } else {
+        CYP_LOGI("CYP_THR", "CPU layout (%s): %s | big cores (all but the slowest class): %s (%d of %d)",
+                 l.by_khz ? "cpuinfo_max_freq" : "cpu_capacity", l.classes[0] ? l.classes : "nothing readable",
+                 l.big_count ? l.big_list : "none", l.big_count, l.cpus);
+    }
 }
 
 void set_runtime_thread_policy(bool enabled) {
@@ -737,8 +881,23 @@ void set_staged_yield(bool enabled) {
 // Without the experiment override: the cores this process may use, not the online count, so a phone with a different
 // core count, or a launcher "CPU cores" mask, sizes the game's worker pools to the cores its threads can really run on.
 // The mask is applied before the game starts (GameActivity -> nativeSetCpuAffinity), and the engine asks at start.
+// 0.1.311 (D4c): when big-core affinity is on and genuinely restricts the game's QoS workers to K cores (K below
+// the usable count — a classic big.LITTLE phone), the game is told K, so REDengine sizes its redDispatcher pool to
+// match. On an all-big-core SoC K is every usable core and the count is unchanged; with affinity off, or no big
+// core inside the cpuset, the usable count stands.
 int reported_cpu_count() {
     if (const int over = g_cpu_count_override.load(std::memory_order_relaxed); over > 0) return over;
+    if (g_big_affinity.load(std::memory_order_relaxed)) {
+        const CpuLayout& l = cpu_layout();
+        if (l.big_count > 0) {
+            cpu_set_t base, want;
+            base_mask(&base);
+            CPU_AND(&want, &base, &l.big);
+            const int k = CPU_COUNT(&want);
+            const int usable = device::usable_cpu_count();
+            if (k > 0 && k < usable) return k;
+        }
+    }
     return device::usable_cpu_count();
 }
 
@@ -1107,7 +1266,7 @@ extern "C" int darwin_os_sync_wake_by_address_all(void* addr, size_t size, uint3
 // --- sched_yield (runtime audit D2) -----------------------------------------------------------------------------------
 // The engine calls sched_yield from 842 places, one of them an endless wait loop. On the kernel's EEVDF scheduler a
 // yield is either an empty system call (~1 us, nothing else runnable on the core) or it moves the thread behind every
-// other runnable thread for up to a whole slice (~3 ms). Staged mode (experiment, set_staged_yield):
+// other runnable thread for up to a whole slice (~3 ms). Staged mode (default since 0.1.311, set_staged_yield):
 //   calls 1..4 of a run      pause ~300 ns in user space (isb loop on the virtual counter), no system call: the
 //                            waited-for value often changes within that time and nobody else wanted the core anyway;
 //   calls 5..64              sched_yield, as before;

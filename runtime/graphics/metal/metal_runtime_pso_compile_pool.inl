@@ -14,7 +14,7 @@
 // - Pass-format variants (resolve_pso_variant) are built from the PSO's functions and formats only: they need no job.
 // - render_pso_dtor calls render_pso_cancel_compile() first: a queued job is dropped, a running one is waited for.
 // - shutdown_flush() drops the queued jobs and waits for the running ones before the Vulkan device can go away.
-// Off by default since 0.1.269; the marker file cyport_async_pso_compile turns it on (MetalDebugOptions::async_render_pso).
+// On by default since 0.1.310 (the marker file cyport_sync_pso_compile turns it off); off by default 0.1.269-0.1.309 (MetalDebugOptions::async_render_pso).
 
 struct PsoCompileJob {
     CypMTLRenderPipelineState* pso = nullptr;

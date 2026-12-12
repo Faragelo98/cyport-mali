@@ -813,6 +813,33 @@ void log_window(double secs, uint64_t frames) {
 }
 }  // namespace alloc_log
 
+// Top-10 slowest GPU units of the window, by worst single instance (Task 7, 0.1.311). The "GPU top" rows of
+// log_gpu_timing_window are by TOTAL ms, so one huge spike hides there; the "slow GPU unit" rows there print
+// only the top 3. This runs before log_gpu_timing_window swaps the window out, and reads the same
+// g_ts_slowest list (already sorted by max_ms in gpu_timing_collect). The description already carries the
+// spec's tuple: the shader hash (vs:/fs:/cs: tags), the draw/dispatch counts ({d=.. v=..} / tg=..) and the
+// render-target size + format ([rt ... WxH fmt=..]); nothing new is tracked, so there is no per-frame cost,
+// only up to 10 log lines per 10 s window. Silent when timestamps are off (pool null).
+void log_gpu_slowest_top10(double secs, uint64_t frames) {
+    if (g_ts_pool == VK_NULL_HANDLE) return;
+    std::vector<SlowUnit> top;
+    {
+        std::lock_guard lock(g_ts_mtx);
+        for (size_t i = 0; i < g_ts_slowest.size() && i < 10; ++i) top.push_back(g_ts_slowest[i]);
+    }
+    if (top.empty()) return;
+    // Timed frames of the window: every frame in forensic mode, else one in kProfileEvery (same scale as
+    // log_gpu_timing_window).
+    const double sample = g_bc_forensic ? 1.0 : static_cast<double>(kProfileEvery);
+    const double fdiv = std::max(1.0, static_cast<double>(frames) / sample);
+    CYP_LOGI(kTag, "GPU slowest %.1fs (worst single unit of the window, top 10):", secs);
+    for (size_t i = 0; i < top.size(); ++i) {
+        const SlowUnit& u = top[i];
+        CYP_LOGI(kTag, "  GPU slowest %2zu: max %8.2f ms (avg %.2f ms/frame, x%u): %s", i + 1, u.max_ms,
+                 u.sum_ms / fdiv, u.count, u.desc.c_str());
+    }
+}
+
 // Every ~10 s of presenting: where the frame time goes (called after a present, outside g_vk_cmd_mtx, serialised by
 // present_after_commit).
 void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
@@ -842,6 +869,14 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
         prev = cur;
         return;
     }
+    // Device state (clocks / thermal / battery) on its own 5 s cadence, ahead of the 10 s window below (Task 7):
+    // log_frame_pacing runs after every present, so this fires about every 5 s of presenting. The 10 s window's
+    // own call is removed below; keeping both would print the line twice at every window boundary.
+    static int64_t s_last_dev_state_ns = 0;
+    if (cur.ns - s_last_dev_state_ns >= 5'000'000'000LL) {
+        s_last_dev_state_ns = cur.ns;
+        log_device_thermal_state();
+    }
     const int64_t dt = cur.ns - prev.ns;
     if (dt < 10000000000LL) return;
     const double secs = static_cast<double>(dt) * 1e-9;
@@ -862,7 +897,6 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
              static_cast<unsigned long long>(cur.sig - prev.sig));
-    log_device_thermal_state();
     log_cpu_threads_window(secs, df);
     stage0::log_window(secs, df);
     heapmem::log_stats(secs);
@@ -964,6 +998,7 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
                  static_cast<unsigned long long>(st.invalidations));
         s_prev_slow = st.slow_lookups;
     }
+    log_gpu_slowest_top10(secs, df);
     log_gpu_timing_window(secs, df);
     // Memory / object churn since the last line (live = created - freed over the whole run).
     {

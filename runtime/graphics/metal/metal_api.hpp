@@ -146,10 +146,14 @@ struct MetalDebugOptions {
     // newRenderPipelineStateWithDescriptor: returns at once and a pool of compile threads builds the VkPipeline; the
     // first draw with the PSO waits for it, or compiles it itself when no pool thread has started it yet. The game asks
     // for PSOs one at a time from one loader thread, so new areas compiled on one core (log 102856: 27 windows of 10 s
-    // with ~10 s of compiling). Off by default since 0.1.269 (the marker file cyport_async_pso_compile turns it on):
-    // the game creates PSOs on its loader thread ahead of their use and waits for each, so a compile inside the call
-    // never reached the render thread; with the pool the game handed PSOs to the render thread before they were
-    // compiled and that thread waited instead (hitches while driving, 0.1.267 / 0.1.268).
+    // with ~10 s of compiling). Off by default again since 0.1.312 hotfix 3b until boot is verified (was on by
+    // default since 0.1.310; the marker file cyport_async_pso_compile turns it on):
+    // the Arm driver offers no VK_EXT_graphics_pipeline_library, so without the pool every cache miss is a 190-250 ms
+    // synchronous compile (0.1.309 log: 17 slow compiles, 3,361 ms in one 10.5 s window). Off by default 0.1.269-0.1.309
+    // because the game creates PSOs on its loader thread ahead of their use and waits for each, so a compile inside the
+    // call never reached the render thread; with the pool the game handed PSOs to the render thread before they were
+    // compiled and that thread waited instead (hitches while driving, 0.1.267 / 0.1.268). That risk remains; the pool's
+    // own stats (jobs by pool / by the draw that needed them / draws waited) in the log decide whether it stays on.
     bool async_render_pso = false;
     // 0.1.270 (metal_runtime_pso_gpl.inl): a render PSO whose full pipeline is not in the pipeline cache (asked with
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED) is linked from per-stage pipeline libraries (VK_EXT_graphics_pipeline_library:
@@ -302,7 +306,11 @@ void on_memory_trim(int level);
 void shutdown_flush();
 
 // Maps Apple MTLPixelFormat enum to VkFormat (unmapped formats log once and return RGBA8Unorm).
-VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt);
+// render_target (default true): 16-bit UNORM/SNORM formats the device cannot linear-filter remap to their SFLOAT
+// twins only for render targets / PSO attachments (0.1.312 hotfix 4); non-render-target textures keep the native
+// format so copyFromBuffer uploads stay raw uint16/int16. Callers that know the texture is not a render target
+// must pass false (dev_new_texture, tex_new_view); PSO attachment sites keep the default.
+VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt, bool render_target = true);
 // Metal enum name without the "MTLPixelFormat" prefix ("?" when unknown).
 const char* mtl_pixel_format_name(uint64_t mtl_fmt);
 

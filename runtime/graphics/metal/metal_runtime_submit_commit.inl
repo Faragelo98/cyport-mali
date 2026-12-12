@@ -564,6 +564,11 @@ VkResult submit_batch_flush_locked() CYP_REQUIRES(g_submit_mtx) {
         }
     }
     VkResult sub_res = VK_SUCCESS;
+    // 0.1.311 task 3 (non-coherent HOST_CACHED): CPU writes into shared buffers reach the GPU only after a
+    // flush. One batched call for every live non-coherent mapped buffer, before the queue lock: the game
+    // writes through `contents` with no hook, so the flush is conservative (all of them, not just the ones
+    // this batch references). A no-op on coherent-only devices.
+    if (g_vk) g_vk->flush_noncoherent_host_writes();
     // The batched submit below is one vkQueueSubmit call (worker 5); the MTLSharedEvent timeline ops ride on
     // it through each entry's VkTimelineSemaphoreSubmitInfo pNext (built above), not through vkQueueSubmit2.
     const int64_t qlock_t0 = mono_now_ns();

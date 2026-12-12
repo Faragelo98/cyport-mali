@@ -1637,15 +1637,17 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
     // Thread policy matrix (docs/runtime-audit.md D4, D2, V2): logged by the darwin layer ("Thread policy" line) and by
     // ADPF ("ADPF (P1): ... measure").
     darwin::set_runtime_thread_policy(!bit(RunnerConfig::kAbLegacyRuntimeThreads));
-    // 0.1.303: big-core affinity is ON by default for Mali / Dimensity 9400+ (the mechanism binds only QoS
-    // USER_INTERACTIVE/USER_INITIATED threads plus the runtime's own frame threads; GCD workers are unbound
-    // again by reset_inherited_affinity). This overrides the launcher toggle: there is no opt-out yet, and a
-    // mis-affinitied thread can starve a little core — see the 0.1.303 report.
-    darwin::set_big_core_affinity(true);
-    // Staged sched_yield follows its launcher toggle (0.1.302 hardcoded this on while the log line reported the
-    // flag bit, so the line said "off" while the behaviour was STAGED). First run with launcher flags 0x0 now
-    // turns staged yield OFF: to keep 0.1.302 behaviour the launcher needs the 0x2000 bit set ("Staged sched_yield").
-    darwin::set_staged_yield(bit(RunnerConfig::kExpStagedYield));
+    // 0.1.311: big-core affinity follows the launcher toggle again (0.1.303 hardcoded it on with no opt-out).
+    // When the toggle is on, the Darwin layer decides per SoC whether any cluster is actually "little": on an
+    // all-big-core SoC (Dimensity 9400/9400+) every core counts as big and no thread is restricted, so ADPF and
+    // Android EAS schedule across all of them. Toggle off — or a non-debug run, where the launcher sends flags 0 —
+    // leaves the game's threads where the system puts them (the runtime's own completion/present threads still
+    // ask for the big cores, which is a no-op on an all-big SoC).
+    darwin::set_big_core_affinity(bit(RunnerConfig::kExpBigCoreAffinity));
+    // 0.1.311: staged sched_yield is the default now (0.1.302 behaviour). The launcher toggle (0x2000) is kept as
+    // an explicit enable but no longer gates it: a run with launcher flags 0x0 used to turn staged yield off
+    // while the log line reported the flag bit, so the setter is called with true unconditionally.
+    darwin::set_staged_yield(true);
     darwin::set_reported_cpu_count(static_cast<int>(RunnerConfig::exp_cpu_count(f)));
     gfx::vk::perf_hint::set_legacy_measure(bit(RunnerConfig::kAbLegacyAdpfMeasure));
     audio::set_legacy_spatial_output(bit(RunnerConfig::kAbLegacySpatialAudio));  // O2
@@ -1676,8 +1678,8 @@ void apply_ab_switches(const RunnerConfig& cfg, gfx::metal::MetalDebugOptions& m
              old_new(RunnerConfig::kAbLegacyRuntimeThreads), old_new(RunnerConfig::kAbLegacySpatialAudio),
              old_new(RunnerConfig::kAbLegacyVkDispatch), old_new(RunnerConfig::kAbLegacyPrivateMapped),
              old_new(RunnerConfig::kAbLegacyAllocation), old_new(RunnerConfig::kAbLegacyModuleIds),
-             "ON (0.1.303 default; launcher toggle overridden, no opt-out yet)",
-             on_off(RunnerConfig::kExpStagedYield),
+             on_off(RunnerConfig::kExpBigCoreAffinity),
+             "ON (0.1.311 default)",
              on_off(RunnerConfig::kExpNoRobustImage), on_off(RunnerConfig::kExpRam8Gb), cpu_text);
     // The four setters above no longer log the policy line themselves (they used to fire it on the first call,
     // before the other switches were set, so the 0.1.302 line said "plain" while the behaviour was STAGED):

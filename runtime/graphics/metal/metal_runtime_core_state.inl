@@ -185,6 +185,61 @@ void pending_tex_zero_add_locked(VkImage img, VkBuffer whole, VkDeviceSize off, 
                                  uint32_t layers, uint32_t w, uint32_t h, uint32_t d) CYP_REQUIRES(g_init_mtx);
 void pending_tex_zero_note_copy_locked(VkImage img, const VkBufferImageCopy& region) CYP_REQUIRES(g_init_mtx);
 void pending_tex_zero_cancel(VkImage img);
+
+// `needs_zero_init` (Task 4, spec item 3) is not a separate bool on CypMTLTexture: a texture that still owes its
+// creation fill is exactly a texture with an entry in g_pending_tex_zero (metal_runtime_submit_cmd_pools.inl),
+// registered by pending_tex_zero_add_locked and removed when the fill is recorded or proven unnecessary. A texture
+// whose memory is fresh (its own allocation, or a clean heap range) never gets an entry and needs no fill. A bool
+// would duplicate that entry's existence across two files (the struct lives in metal_runtime_core_objects.inl,
+// the entry in metal_runtime_submit_cmd_pools.inl); the entry is the flag. What was missing is the coverage: only
+// replaceRegion copies queued into the init batch counted, so the game's copyFromBuffer uploads and render-pass
+// clears never skipped a fill (655.7 MiB zero-filled, 0 skipped in the spec's window). The two notes below extend
+// the same coverage rule to them; "covered" is pending_tex_zero_note_copy_locked's definition, and a fully covered
+// texture drops its fill and counts in g_stat_tex_zero_skipped, exactly as a fully replaceRegion-covered one does.
+//
+// Soundness (why a blit / clear may count at all): the entry still being there at note time means no command buffer
+// has been committed since the texture was created — every commit flushes the init batch and consumes the map
+// (record_pending_zero_fills_locked) — so no committed work can read the texture before the blit / clear that covers
+// it. What this does NOT prove is order inside one command buffer: a draw sampling the texture, or a render pass
+// loading it, encoded earlier in the SAME command buffer would run before the blit / clear and read stale data
+// instead of Metal's guaranteed zeros. The callers must therefore only note a blit / clear that is the texture's
+// first use in the command buffer being recorded — which is the streaming path (create, upload, then use). A partial
+// upload, a sample, or a Load action must never call these: the fill stays, recorded into the init batch ahead of
+// the next commit, as today. Commits are also assumed to happen in encode order, the same assumption the init batch
+// already relies on.
+//
+// Wiring (not in Task 4's files): define nothing new — both notes forward to pending_tex_zero_note_copy_locked.
+// Call pending_tex_zero_note_blit_locked from blit_buf_to_tex (metal_runtime_setup_register.inl) with the
+// VkBufferImageCopy the blit records, under g_init_mtx (the blit path holds the recording lock; take g_init_mtx
+// around the note only). Call pending_tex_zero_note_clear_locked from render-pass begin
+// (metal_runtime_rec_render_encoder.inl) for each attachment whose load action is Clear or DontCare, with the
+// attachment's mip / layer and that mip's extent, and only when the pass's render area covers the whole extent.
+void pending_tex_zero_note_blit_locked(VkImage img, const VkBufferImageCopy& region) CYP_REQUIRES(g_init_mtx);
+void pending_tex_zero_note_clear_locked(VkImage img, uint32_t mip, uint32_t layer, uint32_t w, uint32_t h,
+                                        uint32_t d) CYP_REQUIRES(g_init_mtx);
+
+// A copyFromBuffer blit into `img`: the same coverage note as a queued replaceRegion copy. Only a copy covering a
+// whole (mip, layer) pair counts (note_copy's rule); the fill drops once every pair is covered. No-op when the
+// texture has no pending entry (already filled, or never needed one). For a texture view the region's mip / layer
+// are absolute in the parent image while the entry counts the view's own pairs, so coverage may never complete and
+// the fill is kept — the conservative outcome.
+void pending_tex_zero_note_blit_locked(VkImage img, const VkBufferImageCopy& region) CYP_REQUIRES(g_init_mtx) {
+    pending_tex_zero_note_copy_locked(img, region);
+}
+
+// A render-pass attachment of `img` at (mip, layer) whose load action is Clear or DontCare: the pass writes the
+// whole mip extent before anything can read it, so it covers that pair like a full copy. `w/h/d` are that mip's
+// extent (texture dimensions shifted right by `mip`, each at least 1), in the pending entry's coordinates. Load
+// must never call this. A DontCare attachment declares its contents unwanted, so skipping the fill there is the
+// spec's rule, not a guess about what the game reads later.
+void pending_tex_zero_note_clear_locked(VkImage img, uint32_t mip, uint32_t layer, uint32_t w, uint32_t h,
+                                        uint32_t d) CYP_REQUIRES(g_init_mtx) {
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+    region.imageOffset = {0, 0, 0};
+    region.imageExtent = {std::max(1u, w), std::max(1u, h), std::max(1u, d)};
+    pending_tex_zero_note_copy_locked(img, region);
+}
 extern std::vector<vk::VkAllocatedBuffer> g_init_staging CYP_GUARDED_BY(g_init_mtx);
 // GPU completion tracking (defined with the completion thread).
 extern std::atomic<uint64_t> g_completed_seq;
@@ -356,7 +411,11 @@ MetalDebugOptions g_debug_opts;
 
 // Thermal state next to every frame-pacing line, so a slower window can be told apart from a heavier scene:
 // Android's thermal status (AThermal, API 30, looked up at run time) and the GPU clock / its current cap from
-// kgsl sysfs when the device lets an app read them ("n/a" otherwise).
+// kgsl sysfs when the device lets an app read them ("n/a" otherwise). Task 7 (0.1.311): the same line also
+// carries the Mali GPU clock (the 15T Pro is Dimensity, no kgsl), the three CPU cluster frequencies and the
+// battery level / temperature, so an outdoor FPS drop can be attributed to DVFS / thermal throttling instead of
+// GPU work. Every sysfs read below fails soft (missing or unreadable file = "n/a", never a warning): stock
+// HyperOS denies most of these nodes to an app under SELinux, so a missing value is expected, not an error.
 long long read_sysfs_ll(const char* path) {
     FILE* f = std::fopen(path, "r");
     if (!f) return -1;
@@ -364,6 +423,47 @@ long long read_sysfs_ll(const char* path) {
     if (std::fscanf(f, "%lld", &v) != 1) v = -1;
     std::fclose(f);
     return v;
+}
+// Mali GPU frequency (cur / cap), for devices without kgsl. Candidates in order: the Mali misc node
+// (/sys/class/misc/mali0/device/dvfs, a file holding the current frequency on some kernels, or a directory
+// holding cur_freq on others), then a scan of /sys/class/devfreq for a node whose name mentions gpu/mali
+// (the node name differs per SoC, so it is discovered, not hard-coded). Resolved once: a node absent at
+// boot does not appear later, and a node SELinux denies stays denied. Returns false when no candidate
+// yields a positive current frequency.
+bool mali_gpu_freq(long long& cur, long long& cap) {
+    static std::string s_cur, s_max;
+    static bool s_probed = false;
+    if (!s_probed) {
+        s_probed = true;
+        static const char* const kPairs[][2] = {
+            {"/sys/class/misc/mali0/device/dvfs", "/sys/class/misc/mali0/device/max_freq"},
+            {"/sys/class/misc/mali0/device/dvfs/cur_freq", "/sys/class/misc/mali0/device/dvfs/max_freq"},
+        };
+        for (const auto& p : kPairs) {
+            if (read_sysfs_ll(p[0]) > 0) {
+                s_cur = p[0];
+                if (read_sysfs_ll(p[1]) > 0) s_max = p[1];
+                break;
+            }
+        }
+        if (s_cur.empty()) {
+            std::error_code ec;
+            for (const auto& de : std::filesystem::directory_iterator("/sys/class/devfreq", ec)) {
+                const std::string name = de.path().filename().string();
+                if (name.find("gpu") == std::string::npos && name.find("mali") == std::string::npos) continue;
+                const std::string cur_p = (de.path() / "cur_freq").string();
+                if (read_sysfs_ll(cur_p.c_str()) <= 0) continue;
+                s_cur = cur_p;
+                const std::string max_p = (de.path() / "max_freq").string();
+                if (read_sysfs_ll(max_p.c_str()) > 0) s_max = max_p;
+                break;
+            }
+        }
+    }
+    if (s_cur.empty()) return false;
+    cur = read_sysfs_ll(s_cur.c_str());
+    cap = s_max.empty() ? -1 : read_sysfs_ll(s_max.c_str());
+    return cur > 0;
 }
 void log_device_thermal_state() {
     using AcquireFn = void* (*)();
@@ -381,11 +481,26 @@ void log_device_thermal_state() {
     }
     static const char* const kStatus[] = {"none", "light", "moderate", "severe", "critical", "emergency", "shutdown"};
     const int st = (s_mgr && s_status) ? s_status(s_mgr) : -1;
-    auto mhz = [](long long hz) { return hz > 0 ? (hz > 100000 ? hz / 1000000 : hz) : -1; };  // Hz or MHz files
+    // sysfs frequencies come in Hz (kgsl / devfreq, raw >= 100,000,000), kHz (cpufreq scaling_cur_freq, raw
+    // 100,000..~3,600,000) or MHz (some Mali nodes, raw <= ~4,000); the raw bands do not overlap, so the unit
+    // is the magnitude. Anything outside the bands, or unreadable, is -1 ("n/a").
+    auto mhz = [](long long v) {
+        if (v <= 0) return -1LL;
+        if (v >= 100000000LL) return v / 1000000;  // Hz
+        if (v >= 100000LL) return v / 1000;        // kHz
+        return v;                                  // MHz
+    };
     long long cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/gpuclk");
     if (cur <= 0) cur = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq");
     long long cap = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq");
     if (cap <= 0) cap = read_sysfs_ll("/sys/class/kgsl/kgsl-3d0/max_gpuclk");
+    if (cur <= 0) {
+        long long mcur = -1, mcap = -1;
+        if (mali_gpu_freq(mcur, mcap)) {
+            cur = mcur;
+            if (cap <= 0) cap = mcap;
+        }
+    }
     char clk[64] = "n/a", capb[64] = "n/a";
     if (mhz(cur) > 0) std::snprintf(clk, sizeof(clk), "%lld MHz", mhz(cur));
     if (mhz(cap) > 0) std::snprintf(capb, sizeof(capb), "%lld MHz", mhz(cap));
@@ -393,8 +508,38 @@ void log_device_thermal_state() {
     const float headroom = vk::perf_hint::thermal_headroom();
     char hb[24] = "n/a";
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
-    CYP_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)",
-             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb);
+    // CPU clusters (Dimensity 9400+: cpu0-3 efficiency, cpu4-6 performance, cpu7 prime; the indices, not the
+    // names, are what the log records). scaling_cur_freq is kHz; a cluster an app may not read stays "n/a".
+    char cpu[96] = "n/a";
+    {
+        const long long f0 = mhz(read_sysfs_ll("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq"));
+        const long long f4 = mhz(read_sysfs_ll("/sys/devices/system/cpu/cpu4/cpufreq/scaling_cur_freq"));
+        const long long f7 = mhz(read_sysfs_ll("/sys/devices/system/cpu/cpu7/cpufreq/scaling_cur_freq"));
+        if (f0 > 0 || f4 > 0 || f7 > 0) {
+            char b0[16] = "n/a", b4[16] = "n/a", b7[16] = "n/a";
+            if (f0 > 0) std::snprintf(b0, sizeof(b0), "%lld", f0);
+            if (f4 > 0) std::snprintf(b4, sizeof(b4), "%lld", f4);
+            if (f7 > 0) std::snprintf(b7, sizeof(b7), "%lld", f7);
+            std::snprintf(cpu, sizeof(cpu), "%s/%s/%s MHz (cpu0/4/7)", b0, b4, b7);
+        }
+    }
+    // Battery level (%) and temperature (temp is tenths of a degree C). Omitted as a whole when unreadable.
+    char batt[48] = "n/a";
+    {
+        const long long lvl = read_sysfs_ll("/sys/class/power_supply/battery/capacity");
+        const long long tmp = read_sysfs_ll("/sys/class/power_supply/battery/temp");
+        if (lvl >= 0 || tmp >= 0) {  // -1 = unreadable; a real battery temperature is never below 0 C
+            if (lvl >= 0 && tmp >= 0) {
+                std::snprintf(batt, sizeof(batt), "%lld%% %.1fC", lvl, static_cast<double>(tmp) / 10.0);
+            } else if (lvl >= 0) {
+                std::snprintf(batt, sizeof(batt), "%lld%%", lvl);
+            } else {
+                std::snprintf(batt, sizeof(batt), "%.1fC", static_cast<double>(tmp) / 10.0);
+            }
+        }
+    }
+    CYP_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s) | CPU %s | batt %s",
+             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb, cpu, batt);
 }
 
 // <shader_cache>/hot_pipelines.txt: the pipeline cache lives in a per-shader-cache-version directory

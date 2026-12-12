@@ -213,6 +213,76 @@ void set_force(bool on) {
 }
 std::atomic<uint64_t> g_stat_blits{0}, g_stat_replace{0}, g_stat_bytes_in{0}, g_stat_bytes_out{0}, g_stat_skipped{0};
 std::atomic<uint64_t> g_stat_cpu{0}, g_stat_cpu_bytes_out{0};  // tiny mips decoded on the CPU instead of the GPU
+std::atomic<uint64_t> g_stat_bc6h{0};  // BC6H decodes (modes 8/9): the ASTC-HDR transcode candidates, counted in note()
+
+// --- BC6H -> ASTC 4x4 SFLOAT transcode (0.1.311 task 5): detection + routing only --------------------------
+// What exists: a BC6H *decoder* (kDecodeBc6hSpv -> RGBA16F, 8 bytes/texel) and a lossy BC1/2/3/7 -> ASTC
+// transcode (0.1.308, explicitly rejects BC6H). What does NOT exist: a BC6H -> ASTC *encoder* (no shader
+// writes ASTC blocks, no ASTC disk cache anywhere in the tree — the only disk caches are the shader / SPIR-V
+// and PSO caches) and no ASTC-HDR feature query. This block detects whether one COULD run and routes the
+// decision, and BC6H keeps decoding to RGBA16F. The encoder
+// (a new bcn_decode_bc6h_astc compute shader + plan() writing ASTC pitches + decoded_format() returning
+// VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK for BC6H + a disk cache for the transcoded blocks) is the follow-up; wiring
+// decoded_format() to ASTC before the encoder exists would store RGBA16F texels in an ASTC image (garbage).
+// Kill switch: CYPORT_NO_ASTC_TRANSCODE=1 in the environment. NOTE (Mac rebase): the marker-file half
+// (cyport_no_astc_transcode) already exists on this tree (0.1.308) but gates the lossy BC1/2/3/7 transcode,
+// not this env var; this env switch gates only the BC6H-HDR routing predicate (today: the log line in
+// emulated()). Wiring the marker to this env var is a follow-up in cp2077_markers.{hpp,cpp} +
+// cp2077_runner.cpp — the same shape as cyport_vk_validation -> CYPORT_VK_VALIDATION (vk_context.cpp:82-87).
+bool astc_transcode_killed() {
+    static const bool killed = [] {
+        const char* v = std::getenv("CYPORT_NO_ASTC_TRANSCODE");
+        const bool on = v && v[0] != '\0' && std::strcmp(v, "0") != 0;
+        if (on) CYP_LOGW(kTag, "ASTC transcode: disabled by CYPORT_NO_ASTC_TRANSCODE");
+        return on;
+    }();
+    return killed;
+}
+
+// Could a BC6H -> ASTC 4x4 SFLOAT transcode run on this device? Decided once: the extension is present, the
+// textureCompressionASTC_HDR feature is on, and the ASTC 4x4 SFLOAT format is sampled + transfer-destination
+// capable. A driver without ASTC HDR (or a format without TRANSFER_DST, which the transcode's copy needs) keeps
+// the RGBA16F decode; the check is a no-op there. Independent of emulated(): ASTC HDR is orthogonal to BC.
+bool astc_hdr_available() {
+    static const int avail = [] {
+        if (!g_vk || g_vk->device() == VK_NULL_HANDLE) return 0;
+        uint32_t n = 0;
+        if (vkEnumerateDeviceExtensionProperties(g_vk->physical_device(), nullptr, &n, nullptr) != VK_SUCCESS) {
+            return 0;
+        }
+        std::vector<VkExtensionProperties> exts(n);
+        if (vkEnumerateDeviceExtensionProperties(g_vk->physical_device(), nullptr, &n, exts.data()) != VK_SUCCESS) {
+            return 0;
+        }
+        bool ext = false;
+        for (const VkExtensionProperties& e : exts) {
+            if (std::strcmp(e.extensionName, VK_EXT_TEXTURE_COMPRESSION_ASTC_HDR_EXTENSION_NAME) == 0) {
+                ext = true;
+                break;
+            }
+        }
+        if (!ext) return 0;
+        VkPhysicalDeviceTextureCompressionASTCHDRFeaturesEXT hdr{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &hdr;
+        vkGetPhysicalDeviceFeatures2(g_vk->physical_device(), &f2);
+        if (hdr.textureCompressionASTC_HDR != VK_TRUE) return 0;
+        const VkFormatFeatureFlags need =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        if ((vk_format_features(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK) & need) != need) return 0;
+        return 1;
+    }();
+    return avail == 1;
+}
+
+// Would this BC6H texture take the transcode, if the encoder existed? The routing predicate for the follow-up:
+// decoded_format() returns VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK for it only when this is true AND the encoder shader
+// is linked in. Until then every caller must treat a true result as "candidate, decode to RGBA16F".
+bool astc_hdr_transcode_wanted(uint64_t mtl_fmt) {
+    if (mtl_fmt != 150 && mtl_fmt != 151) return false;  // BC6H_RGBFloat / BC6H_RGBUfloat only
+    return astc_hdr_available() && !astc_transcode_killed();
+}
 
 // Decided once, on the first question after the Vulkan device exists (the first texture): the driver's BC feature
 // and the format features of every BC format the game uses (SAMPLED + TRANSFER_DST).
@@ -264,11 +334,23 @@ bool emulated() {
                  wave, wave_ok ? "native single-cluster lowering active" : "unexpected subgroup size",
                  arm ? "ARM Mali-G925 native build" : "");
     }
+    // 0.1.311 task 5: BC6H -> ASTC 4x4 SFLOAT is detection + routing only (see the block above set_force): no
+    // in-tree BC6H->ASTC encoder and no ASTC disk cache, so BC6H decodes to RGBA16F either way. This line says
+    // whether the transcode COULD run once the encoder exists, so the follow-up has a baseline to compare
+    // against (ASTC 4x4 SFLOAT is 1 byte/texel vs RGBA16F's 8: an 8x memory saving on BC6H textures).
+    CYP_LOGI(kTag, "ASTC transcode: BC6H -> ASTC 4x4 SFLOAT %s (HDR extension+feature+format %s, kill switch %s); "
+             "no in-tree BC6H->ASTC encoder, BC6H decodes to RGBA16F (8 B/px)",
+             astc_hdr_transcode_wanted(151) ? "would run once the encoder exists" : "not available",
+             astc_hdr_available() ? "ok" : "missing",
+             astc_transcode_killed() ? "ON (CYPORT_NO_ASTC_TRANSCODE)" : "off");
     g_state.store(decode ? 1 : 0, std::memory_order_release);
     return decode;
 }
 
 // VkFormat the image of a BC MTLPixelFormat is created in: the decoded format when emulated, else `vk`.
+// 0.1.311 task 5: when the BC6H -> ASTC encoder exists, this returns VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK for
+// BC6H (mtl 150/151) while astc_hdr_transcode_wanted(mtl_fmt) is true — and plan() must then write ASTC
+// block pitches (16 bytes per 4x4 block) instead of RGBA16F texel pitches. Until then it returns RGBA16F.
 VkFormat decoded_format(uint64_t mtl_fmt, VkFormat vk) {
     if (mtl_fmt < 130 || mtl_fmt > 153) return vk;  // cheap test first: called for every format lookup
     Kind k;
@@ -637,14 +719,17 @@ std::unordered_map<void*, ScratchArena> g_scratch_by_cb;
 //   - largest single decode in the sampled note() lines: 1 MiB (a 1 MiB decode only fits a fresh arena);
 //   - arena exhausted with 529-673 KiB already used, i.e. the incoming decode was ~375-520 KiB, so the
 //     observed per-command-buffer burst need is ~1.2 MiB (used + incoming).
-// 4 MiB is ~3.3x that observed need: it holds the largest observed single decode plus ~3 MiB of burst
-// decodes per recording. Anything bigger still falls back to a per-decode buffer (unchanged behaviour).
-// Cost: 4 MiB per live arena; worst case kMaxScratchCbs * 4 MiB = 128 MiB if all 32 slots are live at
+// 0.1.311 task 5: 16 MiB (was 4 MiB). A single 1024x1024 BC7 decode is 4 MiB, so it only just fit a fresh
+// 4 MiB arena and any burst alongside it fell back to a per-decode buffer; 16 MiB holds it plus the command
+// buffer's other decodes. The 0.1.307 measurement above still stands (observed burst ~1.2 MiB); the bump
+// buys headroom for the largest single decode, not for a larger burst. Anything bigger still falls back to
+// a per-decode buffer (unchanged behaviour).
+// Cost: 16 MiB per live arena; worst case kMaxScratchCbs * 16 MiB = 512 MiB if all 32 slots are live at
 // once. In practice entries are erased when their command buffer dies (scratch_erase), so the steady-state
 // live count is the number of in-flight command buffers that record decodes (a handful); the 0.1.303 logs
 // created 32 arenas in the first 20 s only because dead entries were never erased (see scratch_erase).
-constexpr VkDeviceSize kScratchArenaBytes = 4ULL << 20;  // 4 MiB per command buffer
-constexpr size_t kMaxScratchCbs = 32;                    // bounds the map; past it, decodes fall back
+constexpr VkDeviceSize kScratchArenaBytes = 16ULL << 20;  // 16 MiB per command buffer
+constexpr size_t kMaxScratchCbs = 32;                     // bounds the map; past it, decodes fall back
 std::atomic<uint64_t> g_stat_scratch_reuse{0}, g_stat_scratch_fallback{0}, g_stat_scratch_arenas{0};
 
 // Acquires `bytes` of scratch for a decode recorded into `cb`. On success returns the arena buffer and
@@ -749,6 +834,19 @@ void scratch_erase(void* cb) {
 void note(const char* path, const Kind& k, const Job& j, uint64_t in_bytes, uint64_t out_bytes, uint64_t n) {
     g_stat_bytes_in.fetch_add(in_bytes, std::memory_order_relaxed);
     g_stat_bytes_out.fetch_add(out_bytes, std::memory_order_relaxed);
+    if (k.mode == 8 || k.mode == 9) {
+        // BC6H: the ASTC-HDR transcode candidate. Counted so the "ASTC transcode" log line can show how many
+        // BC6H decodes ran and what they cost as RGBA16F (8 B/px) versus ASTC 4x4 SFLOAT (1 B/px) — the saving
+        // the encoder follow-up would realise. The decode itself still writes RGBA16F (see the block above
+        // set_force): there is no in-tree BC6H->ASTC encoder yet.
+        const uint64_t bn = g_stat_bc6h.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (bn <= 5 || (bn & (bn - 1)) == 0) {
+            CYP_LOGI(kTag, "ASTC transcode: BC6H decode #%llu (%s): %llu bytes as RGBA16F (ASTC 4x4 SFLOAT would be "
+                     "%llu); no in-tree encoder, decode continues",
+                     static_cast<unsigned long long>(bn), path, static_cast<unsigned long long>(out_bytes),
+                     static_cast<unsigned long long>(out_bytes / 8));
+        }
+    }
     if (n <= 5 || (n & (n - 1)) == 0) {
         CYP_LOGI(kTag, "BC decode #%llu (%s): mode %u, %ux%u blocks x %u, %llu -> %llu bytes (totals: %llu blits, %llu "
                  "replaceRegion, %llu CPU, %llu MiB -> %llu MiB, %llu skipped, scratch reuse %llu / fallback %llu / "

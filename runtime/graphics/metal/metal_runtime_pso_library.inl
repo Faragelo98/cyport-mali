@@ -818,7 +818,8 @@ void* dev_new_render_pso(CypMTLDevice*, objc::SEL, CypMTLRenderPipelineDescripto
     pso->pipeline_layout = g_shared_pipeline_layout;
     pso->vertex_input = build_vertex_input(desc->vertex_desc, pso->vertex_fn);
     // Everything the compile needs is in the PSO now (its functions are held); the pool builds the pipeline unless it
-    // is off (marker cyport_sync_pso_compile) or stopped. Readers wait through render_pso_main_pipeline().
+    // is off (off by default since 0.1.269; the marker file cyport_async_pso_compile turns it on) or stopped.
+    // Readers wait through render_pso_main_pipeline().
     if (pso_pool_submit(pso)) return pso;
     // 0.1.270: the full pipeline from the cache, or one linked from libraries now and the full compile in the
     // background (metal_runtime_pso_gpl.inl). Either way the PSO is finished when the game's call returns.

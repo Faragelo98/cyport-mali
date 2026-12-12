@@ -1158,11 +1158,17 @@ void dump_recent_dispatches_body(const char* reason, uint32_t n, uint32_t count 
                      describe_draw_buffer(in.bc_src, in.bc_src).c_str(),
                      describe_draw_buffer(in.bc_dst, in.bc_dst).c_str());
         }
-        for (const DispatchBcBuf& b : in.bufs) {
+        // Only the recorded entries (n_bufs / n_texs): the fixed arrays are zero-filled past them, and
+        // printing all 8 slots turned every record into 8 "compute buffer(0): 0x0" lines plus 8 null-texture
+        // lines that read as null bindings (0.1.308 breadcrumbs log). The attribution scan already skips
+        // empty slots (b.addr == 0); the dump should too. Log output only; the records are unchanged.
+        for (uint8_t i = 0; i < in.n_bufs; ++i) {
+            const DispatchBcBuf& b = in.bufs[i];
             CYP_LOGE("CYP_MTL", "      compute buffer(%u): %s", b.slot,
                      describe_draw_buffer(b.base, b.addr).c_str());
         }
-        for (const DispatchBcTex& t : in.texs) {
+        for (uint8_t i = 0; i < in.n_texs; ++i) {
+            const DispatchBcTex& t = in.texs[i];
             CYP_LOGE("CYP_MTL", "      %s texture slot %u: %s", t.slot == UINT32_MAX ? "storage image" : "texture",
                      t.gpu_id, describe_slot_diag(t.gpu_id).c_str());
         }

@@ -284,6 +284,8 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
     PassAttList<VkImageView> views;
     PassAttList<VkClearValue> clears;
     PassAttList<CypMTLTexture*> att_tex;  // per attachment, for the layout bookkeeping after the pass
+    PassAttList<uint32_t> att_mip;   // per attachment, absolute mip (view_base_mip + level), for the Task 4 clear note
+    PassAttList<uint32_t> att_layer;  // per attachment, absolute layer (view_base_layer + slice), ditto
     VkAttachmentReference crefs[kMaxColorAttachments];
     for (uint32_t i = 0; i < n_color; ++i) {
         crefs[i] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
@@ -317,6 +319,8 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         cv.color.float32[3] = static_cast<float>(a->clear_color.a);
         clears.push_back(cv);
         att_tex.push_back(tex);
+        att_mip.push_back(tex->view_base_mip + static_cast<uint32_t>(a->level));
+        att_layer.push_back(tex->view_base_layer + static_cast<uint32_t>(a->slice));
     }
     VkAttachmentReference dref{VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
     if (sig.ds != VK_FORMAT_UNDEFINED) {
@@ -347,6 +351,8 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         cv.depthStencil.stencil = sa ? sa->clear_stencil : 0;
         clears.push_back(cv);
         att_tex.push_back(ds_tex);
+        att_mip.push_back(ds_tex->view_base_mip + static_cast<uint32_t>(dsa->level));
+        att_layer.push_back(ds_tex->view_base_layer + static_cast<uint32_t>(dsa->slice));
     }
 
     VkSubpassDescription sub{};
@@ -516,6 +522,33 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         cb->enc_since_rp = 1;
     }
     for (size_t i = 0; i < att_tex.size(); ++i) set_layout(att_tex[i]->vk_img, ads[i].finalLayout);
+
+    // 0.1.311 task 4 (wired by the task-4 wiring follow-up): a Clear / DontCare load of a whole mip covers
+    // the attachment's pending creation fill like a full copy (pending_tex_zero_note_clear_locked); the fill
+    // drops once every (mip, layer) pair is covered. Both aspects of a depth/stencil attachment must be
+    // covered (a depth Clear with a stencil Load leaves stencil stale), and the pass's render area (ext,
+    // the min over attachment mip extents, origin (0,0)) must span the mip's whole extent. Never for Load
+    // (or NONE). Placed here, after the framebuffer exists, so a failed render-pass / framebuffer creation
+    // cannot drop a fill this pass never actually cleared. Lock order allows g_init_mtx under the recording
+    // lock (core_locks.inl: g_vk_cmd_mtx -> ... -> g_init_mtx); it is taken around each note only. The
+    // note is a no-op for textures with no pending entry.
+    for (size_t i = 0; i < ads.size(); ++i) {
+        const VkAttachmentDescription& ad = ads[i];
+        const bool d_covered = ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                               ad.loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        const bool s_covered = ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                               ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        if (!d_covered || !s_covered) continue;
+        CypMTLTexture* tex = att_tex[i];
+        const uint32_t mip = att_mip[i];
+        const uint32_t layer = att_layer[i];
+        const uint32_t mw = std::max(1u, tex->vk_img.width >> mip);
+        const uint32_t mh = std::max(1u, tex->vk_img.height >> mip);
+        const uint32_t md = tex->vk_img.depth > 1 ? std::max(1u, tex->vk_img.depth >> mip) : 1u;
+        if (ext.width < mw || ext.height < mh) continue;
+        std::lock_guard init_lock(g_init_mtx);
+        pending_tex_zero_note_clear_locked(tex->vk_img.image, mip, layer, mw, mh, md);
+    }
 
     VkRenderPassBeginInfo rpbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     rpbi.renderPass = rp;

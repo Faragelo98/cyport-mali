@@ -58,6 +58,8 @@
     X(vkFreeMemory)                               \
     X(vkMapMemory)                                \
     X(vkUnmapMemory)                              \
+    X(vkFlushMappedMemoryRanges)                  \
+    X(vkInvalidateMappedMemoryRanges)             \
     X(vkCreateBuffer)                             \
     X(vkDestroyBuffer)                            \
     X(vkBindBufferMemory)                         \

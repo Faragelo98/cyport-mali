@@ -126,12 +126,17 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         CYP_LOGW(kTag, "%s exists: shader modules stay in memory (not rebuilt from the SPIR-V cache per compile)",
                  p.c_str());
     }
-    // Experiment (0.1.267, off by default since 0.1.269): render PSOs compiled by the compile pool. The game creates
-    // PSOs on its loader thread ahead of use and waits for each; returning at once let it hand a PSO to the render
-    // thread before the pool was done, so that thread waited instead (user: hitches while driving).
+    // Render PSOs compiled by the compile pool (0.1.267 experiment, off by default 0.1.269-0.1.309, on by default
+    // since 0.1.310, off again by default since 0.1.312 hotfix 3b until boot is verified): the Arm driver offers no
+    // VK_EXT_graphics_pipeline_library, so the pool is the only way a
+    // cache miss avoids a 190-250 ms synchronous compile on the game's thread (0.1.309 log: 17 slow compiles,
+    // 3,361 ms in one 10.5 s window). The 0.1.269 reason it was off still applies - the game can hand a PSO to the
+    // render thread before the pool is done, and that thread waits instead (hitches while driving, 0.1.267/0.1.268)
+    // - so the pool's own stats (jobs by pool / by the draw that needed them / draws waited) in the next log decide
+    // whether it stays on. The marker below opts back into the pool (hotfix 3b default is synchronous).
     if (const std::string p = marker("cyport_async_pso_compile"); file_exists(p)) {
         m.async_render_pso = true;
-        CYP_LOGW(kTag, "%s exists: render PSOs compiled by the background pool (experiment)", p.c_str());
+        CYP_LOGW(kTag, "%s exists: render PSOs compiled by the background pool", p.c_str());
     }
     // 0.1.270: rollbacks of the pipeline-library fast link and of the background compute pipeline compiles.
     if (const std::string p = marker("cyport_no_pipeline_library"); file_exists(p)) {
@@ -144,16 +149,23 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         CYP_LOGW(kTag, "%s exists: compute pipelines are compiled only at their first dispatch", p.c_str());
     }
     // Experiment (0.1.195): RelaxedPrecision on float math of fragment / compute shaders (fp16 on Turnip); words
-    // choose the shaders: "fs", "cs" or tag prefixes such as "fs:7249". By default (0.1.219) on for the hottest
-    // register-bound G-buffer material fragment shaders. docs/optimization-audit-4.md P3; the list was checked
-    // against the real Turnip compiler in docs/optimization-audit-9.md, section 6.
+    // choose the shaders: "fs", "cs" or tag prefixes such as "fs:7249". Modes (0.1.311): "all" = every fragment and
+    // compute shader (the pre-0.1.311 behaviour), "fragment-safe" = fragment shaders only. Default with no file is
+    // fragment-safe (MarkerSettings::relaxed_shaders = "fs"): compute shaders stay fp32, because fp16 overflow
+    // (Inf/NaN) in imageStore / bloom writes corrupts the HDR pyramid; a module that executes OpImageWrite stays
+    // fp32 unless its tag is listed explicitly. docs/optimization-audit-4.md P3; the list was checked against the
+    // real Turnip compiler in docs/optimization-audit-9.md, section 6.
     if (const std::string p = marker("cyport_relaxed_precision"); file_exists(p)) {
         const std::string words = read_words(p, 1024);
         const bool off = has_word(words, "off") || has_word(words, "none");
         m.relaxed_precision = !off;
         m.relaxed_shaders = off ? std::string() : words;
-        CYP_LOGW(kTag, "%s exists: RelaxedPrecision %s (%s)", p.c_str(), off ? "off" : "on",
-                 off ? "disabled by marker" : (!words.empty() ? "listed shaders" : "every fragment and compute shader"));
+        const char* mode = off ? "disabled by marker"
+                         : has_word(words, "all") ? "every fragment and compute shader (mode all)"
+                         : has_word(words, "fragment-safe") ? "fragment shaders only (mode fragment-safe)"
+                         : !words.empty() ? "listed shaders"
+                                          : "every fragment and compute shader (empty file)";
+        CYP_LOGW(kTag, "%s exists: RelaxedPrecision %s (%s)", p.c_str(), off ? "off" : "on", mode);
     }
     // Diagnostic for the idle black silhouettes. Sites (0.1.194): "barriers" = full barriers at all four, or
     // "rpbegin" / "rpend" / "dispatch" / "blit" one by one; "depgap" = only what the render pass start dependency

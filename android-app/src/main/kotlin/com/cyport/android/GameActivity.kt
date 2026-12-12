@@ -21,6 +21,7 @@ import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.graphics.Typeface
 import android.hardware.input.InputManager
+import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -576,14 +577,40 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     /**
-     * While the game runs, the display stays at its fastest mode at the current resolution (120 / 144 / 165 Hz ...
-     * whatever the panel has), asked for twice:
+     * The display mode for a frame-rate cap: the lowest mode at this size whose refresh rate is a whole multiple
+     * of the cap and at least 60 Hz — 60 or 120 Hz for a 30 fps cap, 120 Hz for 40 fps, 60 or 120 Hz for 60 fps;
+     * 144 Hz only when it divides cleanly (36 / 48 / 72 fps). A rate R counts as a multiple when some whole number
+     * of game frames fits in one refresh within 0.5 Hz (|R - k*cap| <= 0.5), so a 59.94 Hz panel counts as 60 —
+     * and the 60 Hz floor uses the same tolerance (59.5 Hz), so that mode is not filtered out before the test.
+     * Modes under 60 Hz never win even when they divide the cap: a frame that misses a 30 Hz refresh waits 33 ms.
+     * Null when uncapped (fpsLimit <= 0) or when no mode at this size qualifies: the caller keeps the fastest mode.
+     */
+    private fun pickDisplayModeForCap(modes: List<Display.Mode>, fpsLimit: Int): Display.Mode? {
+        if (fpsLimit <= 0) return null
+        // 59.5 Hz, not 60: the 0.5 Hz tolerance covers the floor too, so a 59.94 Hz panel counts as a 60 Hz mode.
+        return modes.filter { it.refreshRate >= 59.5f }.filter { mode ->
+            val rate = mode.refreshRate.toDouble()
+            val k = Math.round(rate / fpsLimit).toInt()
+            k >= 1 && kotlin.math.abs(rate - k * fpsLimit) <= 0.5
+        }.minByOrNull { it.refreshRate }
+    }
+
+    /**
+     * While the game runs, the display stays at the mode the frame-rate cap wants at the current resolution, asked
+     * for twice:
      *  - the window's preferredDisplayModeId (the mode itself), and
-     *  - a frame-rate vote on the game's surface (Surface.setFrameRate, FIXED_SOURCE, change always). The vote replaces
-     *    the system's guess of the content's frame rate: without it adaptive-refresh panels follow the game's fps down
-     *    and up (friend's log 2026-12-02, Motorola edge 70 max: 241 switches between 120 / 60 / 30 / 24 Hz in 17 min,
-     *    30 Hz with a 30 fps limit, 24 Hz when the game fell to 24 fps), and every switch is a frame shown late or
-     *    twice. A frame that misses a 30 Hz refresh waits 33 ms; at 120 Hz it waits 8 ms.
+     *  - a frame-rate vote on the game's surface (Surface.setFrameRate, FIXED_SOURCE, change always) — the Java
+     *    form of ANativeWindow_setFrameRate, same call and parameters (minSdk 31, the API needs 30). The vote
+     *    replaces the system's guess of the content's frame rate: without it adaptive-refresh panels follow the
+     *    game's fps down and up (friend's log 2026-12-02, Motorola edge 70 max: 241 switches between 120 / 60 /
+     *    30 / 24 Hz in 17 min, 30 Hz with a 30 fps limit, 24 Hz when the game fell to 24 fps), and every switch is
+     *    a frame shown late or twice. A frame that misses a 30 Hz refresh waits 33 ms; at 120 Hz it waits 8 ms.
+     * Uncapped, the mode is the fastest at this size (120 / 144 / 165 Hz ... whatever the panel has). With a cap,
+     * it is the lowest mode at or above 60 Hz whose rate is a whole multiple of the cap (pickDisplayModeForCap),
+     * so every game frame lands on a refresh boundary and the panel stops flipping between rates; a panel with no
+     * such mode keeps the fastest mode. The cap is this activity's own setting (live.fpsLimit, pushed to the
+     * runtime by nativeSetFpsLimit): the choice is re-made on every HUD tick, so a cap changed in the settings
+     * panel takes effect within 250 ms, but the mode itself only switches when the choice changes (requestedModeId).
      * Frame generation needs the fast mode anyway (log 235340: FSR 3 FG at 60 Hz = 30 real frames). Both are
      * requests: the system's own limits win (the player's refresh-rate setting, battery saver, heat), and the rate the
      * display really runs at reaches frame pacing through checkDisplayRate. Not on the PSO compile screen.
@@ -596,23 +623,35 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
         }
         val fastest = sameSize.maxByOrNull { it.refreshRate } ?: return
-        if (fastest.modeId != requestedModeId) {
-            requestedModeId = fastest.modeId
+        // The cap is this activity's setting (live.fpsLimit): the runtime only applies what was pushed to it
+        // (nativeSetFpsLimit at launch, GameSettingsPanel while the game runs), so no value has to come back.
+        val cap = live.fpsLimit
+        val multiple = pickDisplayModeForCap(sameSize, cap)
+        val chosen = multiple ?: fastest
+        if (chosen.modeId != requestedModeId) {
+            requestedModeId = chosen.modeId
             val lp = window.attributes
-            lp.preferredDisplayModeId = fastest.modeId
+            lp.preferredDisplayModeId = chosen.modeId
             window.attributes = lp
             val rates = sameSize.map { String.format(Locale.US, "%.0f", it.refreshRate) }.distinct().joinToString(" / ")
+            val reason = when {
+                multiple != null -> "for the $cap fps cap: the lowest mode at or above 60 Hz that is a whole " +
+                    "multiple of the cap"
+                cap > 0 -> "no mode at this size is a whole multiple of the $cap fps cap at or above 60 Hz, so the " +
+                    "fastest mode stays"
+                else -> "the fastest mode"
+            }
             CyPortJni.nativeLogLine(
                 String.format(
                     Locale.US,
-                    "Display mode: the game runs at the fastest mode %d (%.0f Hz, %dx%d; modes at this size: %s Hz; " +
-                        "now %.0f Hz), the game's surface votes for the same rate - the system may keep a lower rate " +
+                    "Display mode: the game runs at mode %d (%.0f Hz, %dx%d; modes at this size: %s Hz; " +
+                        "now %.0f Hz; %s), the game's surface votes for the same rate - the system may keep a lower rate " +
                         "(refresh-rate setting, battery saver, heat)",
-                    fastest.modeId, fastest.refreshRate, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate,
+                    chosen.modeId, chosen.refreshRate, cur.physicalWidth, cur.physicalHeight, rates, d.refreshRate, reason,
                 ),
             )
         }
-        voteSurfaceFrameRate(fastest.refreshRate)
+        voteSurfaceFrameRate(chosen.refreshRate)
     }
 
     /** Frame-rate vote of the game's surface (see updatePreferredDisplayMode); again for every new surface. */

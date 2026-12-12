@@ -34,6 +34,16 @@ VkDeviceSize pooled_bytes(VkDeviceSize req_size) {
     return (std::max<VkDeviceSize>(1, req_size) + GpuAllocator::kGranule - 1) & ~(GpuAllocator::kGranule - 1);
 }
 
+// Order / equality for VkMappedMemoryRange, for de-duplicating the batched flush / invalidate calls.
+bool mapped_range_less(const VkMappedMemoryRange& a, const VkMappedMemoryRange& b) {
+    if (a.memory != b.memory) return a.memory < b.memory;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    return a.size < b.size;
+}
+bool mapped_range_equal(const VkMappedMemoryRange& a, const VkMappedMemoryRange& b) {
+    return a.memory == b.memory && a.offset == b.offset && a.size == b.size;
+}
+
 // Names of the results the swapchain and memory paths log (the number is logged next to it).
 const char* result_name(VkResult r) {
     switch (r) {
@@ -282,6 +292,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
     max_sampler_aniso_ = props.limits.maxSamplerAnisotropy;
     buffer_image_granularity_ = std::max<VkDeviceSize>(1, props.limits.bufferImageGranularity);
+    // Non-coherent HOST_CACHED memory (0.1.311 task 3, reverted for general buffers by 0.1.312 hotfix 2):
+    // the atom every flush / invalidate range is aligned to, and the CPU-cached type (below) — recorded
+    // here for diagnosis only; no buffer takes it any more, Shared / Managed buffers take the coherent
+    // type (see create_buffer).
+    non_coherent_atom_size_ = std::max<VkDeviceSize>(1, props.limits.nonCoherentAtomSize);
+    cpu_cached_mem_type_ = static_cast<int32_t>(find_cpu_cached_memory_type(~0u));
+    cpu_cached_coherent_ =
+        cpu_cached_mem_type_ >= 0 &&
+        (memory_type_flags(static_cast<uint32_t>(cpu_cached_mem_type_)) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
     // vendorID / deviceID: on Turnip the deviceID carries the chip id (0x44030000 Adreno 825 = A8xx gen1;
     // 0x44030a20 829 / 0x44050a31 840 = gen2; docs/device_compat.md), which tells the GPU generation apart.
     CYP_LOGI(kTag, "Selected GPU: %s (api %u.%u.%u) vendorID 0x%x deviceID 0x%x",
@@ -302,9 +321,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height) {
         }
         const VkMemoryPropertyFlags coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         CYP_LOGI(kTag, "Memory types (1 device-local, 2 host-visible, 4 host-coherent, 8 host-cached): %s | mapped "
-                 "buffers use type %d, CPU-cached ones type %d (-1 = the driver has none, they stay uncached)",
-                 types.c_str(), static_cast<int>(find_memory_type(~0u, coh)),
-                 static_cast<int>(find_memory_type(~0u, coh | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)));
+                 "buffers use type %d, CPU-cached type %d%s (-1 = the driver has none; not selected since hotfix 2)",
+                 types.c_str(), static_cast<int>(find_memory_type(~0u, coh)), cpu_cached_mem_type_,
+                 cpu_cached_coherent_ ? "" : " (non-coherent)");
     }
     if (props.apiVersion >= VK_API_VERSION_1_2 && vkGetPhysicalDeviceProperties2) {
         VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -1789,6 +1808,144 @@ uint32_t VkContext::find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags
     return UINT32_MAX;
 }
 
+uint32_t VkContext::find_cpu_cached_memory_type(uint32_t type_filter) const {
+    // (1) coherent + cached, (2) cached, device-local first: Mali type 1 is (2). (3) any cached host-visible
+    // type. (4) the coherent host-visible type: a device with no HOST_CACHED type keeps the old selection.
+    static const VkMemoryPropertyFlags kTries[] = {
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+            VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+    };
+    for (VkMemoryPropertyFlags props : kTries) {
+        const uint32_t t = find_memory_type(type_filter, props);
+        if (t != UINT32_MAX) return t;
+    }
+    return UINT32_MAX;
+}
+
+bool VkContext::aligned_mapped_range(VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+                                     VkDeviceSize alloc_end, VkMappedMemoryRange& out) const {
+    out = {};
+    if (memory == VK_NULL_HANDLE || size == 0) return false;
+    if (offset + size < offset) return false;  // overflow
+    const VkDeviceSize atom = std::max<VkDeviceSize>(1, non_coherent_atom_size_);
+    const VkDeviceSize a_off = offset & ~(atom - 1);
+    VkDeviceSize a_end = (offset + size + atom - 1) & ~(atom - 1);
+    if (alloc_end != 0 && a_end > alloc_end) {
+        // The range may end unaligned only exactly at the allocation's end (tail exception).
+        a_end = alloc_end;
+        if (a_end <= a_off) return false;
+    } else if (alloc_end == 0 && a_end > offset + size) {
+        // The range end is a buffer end, not the allocation end: aligning past it could leave the allocation
+        // (last range of a block). The whole memory is always valid; it only triggers when the atom is bigger
+        // than the range granularity (Mali: atom 64, granule 256 — never).
+        out.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        out.memory = memory;
+        out.offset = 0;
+        out.size = VK_WHOLE_SIZE;
+        return true;
+    }
+    out.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    out.memory = memory;
+    out.offset = a_off;
+    out.size = a_end - a_off;
+    return out.size != 0;
+}
+
+void VkContext::maintain_noncoherent_ranges(bool invalidate) {
+    if (device_ == VK_NULL_HANDLE) return;
+    std::lock_guard lk(nc_mtx_);
+    if (nc_ranges_.empty()) return;
+    std::vector<VkMappedMemoryRange> ranges;
+    ranges.reserve(nc_ranges_.size());
+    for (const auto& kv : nc_ranges_) {
+        VkMappedMemoryRange r{};
+        if (aligned_mapped_range(kv.second.memory, kv.second.offset, kv.second.size, kv.second.alloc_end, r)) {
+            ranges.push_back(r);
+        }
+    }
+    if (ranges.empty()) return;
+    std::sort(ranges.begin(), ranges.end(), mapped_range_less);
+    ranges.erase(std::unique(ranges.begin(), ranges.end(), mapped_range_equal), ranges.end());
+    // The mutex stays held across the call: destroy erases its entry before freeing the memory, so no range
+    // here can be freed under us.
+    const VkResult res =
+        invalidate ? vkInvalidateMappedMemoryRanges(device_, static_cast<uint32_t>(ranges.size()), ranges.data())
+                   : vkFlushMappedMemoryRanges(device_, static_cast<uint32_t>(ranges.size()), ranges.data());
+    if (invalidate) {
+        nc_invalidate_calls_.fetch_add(1, std::memory_order_relaxed);
+        nc_invalidate_ranges_.fetch_add(ranges.size(), std::memory_order_relaxed);
+    } else {
+        nc_flush_calls_.fetch_add(1, std::memory_order_relaxed);
+        nc_flush_ranges_.fetch_add(ranges.size(), std::memory_order_relaxed);
+    }
+    if (res != VK_SUCCESS) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            CYP_LOGW(kTag, "Non-coherent %s failed: VkResult %d (%zu ranges)",
+                     invalidate ? "invalidate" : "flush", static_cast<int>(res), ranges.size());
+        }
+    } else {
+        static std::atomic<bool> s_logged{false};
+        if (!s_logged.exchange(true, std::memory_order_relaxed)) {
+            CYP_LOGI(kTag, "Non-coherent host memory: first %s of %zu mapped ranges (CPU-cached type %d%s)",
+                     invalidate ? "invalidate" : "flush", ranges.size(), cpu_cached_mem_type_,
+                     cpu_cached_coherent_ ? ", coherent" : "");
+        }
+    }
+}
+
+void VkContext::flush_noncoherent_host_writes() { maintain_noncoherent_ranges(false); }
+
+void VkContext::invalidate_all_noncoherent_mapped() { maintain_noncoherent_ranges(true); }
+
+void VkContext::invalidate_mapped_ranges(const VkMappedMemoryRange* ranges, uint32_t count) {
+    if (device_ == VK_NULL_HANDLE || ranges == nullptr || count == 0) return;
+    std::vector<VkMappedMemoryRange> rs(ranges, ranges + count);
+    std::sort(rs.begin(), rs.end(), mapped_range_less);
+    rs.erase(std::unique(rs.begin(), rs.end(), mapped_range_equal), rs.end());
+    const VkResult res = vkInvalidateMappedMemoryRanges(device_, static_cast<uint32_t>(rs.size()), rs.data());
+    nc_invalidate_calls_.fetch_add(1, std::memory_order_relaxed);
+    nc_invalidate_ranges_.fetch_add(rs.size(), std::memory_order_relaxed);
+    if (res != VK_SUCCESS) {
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            CYP_LOGW(kTag, "Non-coherent invalidate (recorded ranges) failed: VkResult %d (%zu ranges)",
+                     static_cast<int>(res), rs.size());
+        }
+    }
+}
+
+void VkContext::note_noncoherent_created(const VkAllocatedBuffer& buf, VkDeviceSize alloc_end,
+                                         bool invalidate_first) {
+    if (buf.is_coherent || buf.mapped == nullptr || buf.buffer == VK_NULL_HANDLE ||
+        buf.backing_memory == VK_NULL_HANDLE || buf.backing_size == 0) {
+        return;
+    }
+    {
+        std::lock_guard lk(nc_mtx_);
+        nc_ranges_[reinterpret_cast<uint64_t>(buf.buffer)] =
+            NonCoherentRange{buf.backing_memory, buf.backing_offset, buf.backing_size, alloc_end};
+    }
+    if (!invalidate_first) return;
+    // The range may hold stale cache lines from a previous owner of the same memory (sub-allocator /
+    // dedicated-recycle reuse): drop them before the first CPU access, so a later partial-line CPU write
+    // cannot resurrect them. The buffer is not published yet, so its memory cannot be freed under us.
+    VkMappedMemoryRange r{};
+    if (aligned_mapped_range(buf.backing_memory, buf.backing_offset, buf.backing_size, alloc_end, r)) {
+        vkInvalidateMappedMemoryRanges(device_, 1, &r);
+    }
+}
+
+void VkContext::note_noncoherent_destroyed(const VkAllocatedBuffer& buf) {
+    if (buf.buffer == VK_NULL_HANDLE) return;
+    std::lock_guard lk(nc_mtx_);
+    nc_ranges_.erase(reinterpret_cast<uint64_t>(buf.buffer));
+}
+
 bool VkContext::create_buffer(
     VkDeviceSize size,
     VkBufferUsageFlags usage,
@@ -1820,15 +1977,28 @@ bool VkContext::create_buffer(
     if (ubo_cbuffers_ && (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) {
         req.alignment = std::max<VkDeviceSize>(req.alignment, 256);
     }
+    // 0.1.312 hotfix 2: the Task 3 priority selection is reverted — it routed Shared / Managed buffers to
+    // the non-coherent HOST_CACHED type 1 on Mali, and a single missed flush before vkQueueSubmit left the
+    // GPU reading zeroed / stale memory (black screen on boot). Back to the pre-Task-3 lookup: the exact
+    // requested flags first (a driver with a coherent+cached type still gets it, as on Turnip), then the
+    // coherent host-visible type — on Mali that is type 0 (0x7). The flush / invalidate plumbing stays in
+    // place (inert while every buffer is coherent) for the follow-up that scopes type 1 to runtime-owned
+    // readback staging buffers only.
     uint32_t mem_type = find_memory_type(req.memoryTypeBits, mem_props);
     if (mem_type == UINT32_MAX) {
-        mem_type = find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        mem_type = find_memory_type(req.memoryTypeBits,
+                                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     }
     if (mem_type == UINT32_MAX) {
         vkDestroyBuffer(device_, out_buf.buffer, nullptr);
         out_buf.buffer = VK_NULL_HANDLE;
         return false;
     }
+    // Only a host-visible type without HOST_COHERENT needs cache maintenance (a device-local type has no
+    // host mapping at all, so there is nothing to flush or invalidate).
+    const bool mem_coherent =
+        (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0 ||
+        (memory_type_flags(mem_type) & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 
     out_buf.suballoc = 0;
     out_buf.lazily_mapped = false;
@@ -1848,6 +2018,17 @@ bool VkContext::create_buffer(
                 out_buf.size = size;
                 out_buf.alloc_bytes = req.size;
                 out_buf.mapped = pl.mapped;
+                out_buf.is_coherent = mem_coherent;
+                out_buf.backing_memory = pl.memory;
+                out_buf.backing_offset = pl.offset;
+                // The heap's range for this buffer (place() rounds the requirement up to the granularity).
+                const VkDeviceSize gran = buffer_image_granularity_;
+                out_buf.backing_size = gran > 1 ? (std::max<VkDeviceSize>(1, req.size) + gran - 1) / gran * gran
+                                                : std::max<VkDeviceSize>(1, req.size);
+                // No creation-time invalidate for placed ranges: a heap range can alias a live resource, and
+                // invalidating would discard that resource's unflushed CPU writes. The flush registration
+                // above is still safe (a flush only writes dirty lines back).
+                note_noncoherent_created(out_buf, 0, false);
                 if (has_bda_) {
                     VkBufferDeviceAddressInfo bda_info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
                     bda_info.buffer = out_buf.buffer;
@@ -1873,6 +2054,11 @@ bool VkContext::create_buffer(
                 out_buf.size = size;
                 out_buf.alloc_bytes = req.size;
                 out_buf.mapped = a.mapped;
+                out_buf.is_coherent = mem_coherent;
+                out_buf.backing_memory = a.memory;
+                out_buf.backing_offset = a.offset;
+                out_buf.backing_size = a.size;
+                note_noncoherent_created(out_buf, 0, true);
                 mem_buffers_.fetch_add(req.size, std::memory_order_relaxed);
                 if (a.mapped) mem_buffers_mapped_.fetch_add(req.size, std::memory_order_relaxed);
                 mem_pool_used_.fetch_add(a.size, std::memory_order_relaxed);
@@ -1925,6 +2111,11 @@ bool VkContext::create_buffer(
     out_buf.size = size;
     out_buf.alloc_bytes = req.size;
     out_buf.mapped = mapped;
+    out_buf.is_coherent = mem_coherent;
+    out_buf.backing_memory = out_buf.memory;
+    out_buf.backing_offset = 0;
+    out_buf.backing_size = req.size;
+    note_noncoherent_created(out_buf, req.size, true);
     mem_buffers_.fetch_add(req.size, std::memory_order_relaxed);
     if (host_visible) mem_buffers_mapped_.fetch_add(req.size, std::memory_order_relaxed);
     if (has_bda_) {
@@ -1937,6 +2128,7 @@ bool VkContext::create_buffer(
 
 void VkContext::destroy_buffer(VkAllocatedBuffer& buf) {
     if (device_ == VK_NULL_HANDLE) return;
+    note_noncoherent_destroyed(buf);  // before any free: the flush must never see this memory again
     const bool own_memory = buf.memory != VK_NULL_HANDLE;
     const VkDeviceSize bytes = buf.alloc_bytes;
     if ((own_memory || buf.suballoc != 0) && bytes != 0) {
@@ -2105,6 +2297,11 @@ void* VkContext::map_lazily(VkAllocatedBuffer& buf) {
     if (!p) return nullptr;
     buf.lazily_mapped = true;
     __atomic_store_n(&buf.mapped, p, __ATOMIC_RELEASE);
+    // A Private (legacy-mapped) buffer first mapped here joins the non-coherent set now (its range may hold
+    // stale lines from a previous owner, dropped by the creation-time invalidate).
+    if (!buf.is_coherent) {
+        note_noncoherent_created(buf, buf.memory != VK_NULL_HANDLE ? buf.alloc_bytes : 0, true);
+    }
     return p;
 }
 
@@ -2596,6 +2793,26 @@ std::vector<uint64_t> VkContext::query_device_fault_quiet() {
     info.pAddressInfos = addrs.empty() ? nullptr : addrs.data();
     info.pVendorInfos = vendors.empty() ? nullptr : vendors.data();
     if (get_info(device_, &counts, &info) != VK_SUCCESS) return out;
+    // First fault this run: the address alone does not say whether the faulting access was a load or a store, and
+    // the full log_device_fault() only runs on DEVICE_LOST, which these runs never reach (the driver is one-shot:
+    // it keeps reporting the first fault). Log the type and the vendor's code/data once, so the next breadcrumbs
+    // log names the faulting access kind for the wild-pointer addresses (0x20000000+offset family).
+    static bool logged_first_fault = false;
+    if (!logged_first_fault && !addrs.empty()) {
+        logged_first_fault = true;
+        static const char* kAddrType[] = {"none", "read-invalid", "write-invalid", "execute-invalid",
+                                          "ip-unknown", "ip-invalid", "ip-fault"};
+        for (uint32_t i = 0; i < counts.addressInfoCount && i < addrs.size(); ++i) {
+            CYP_LOGE(kTag, "  first fault[%u] %s addr=0x%llx", i,
+                     addrs[i].addressType < 7 ? kAddrType[addrs[i].addressType] : "?",
+                     static_cast<unsigned long long>(addrs[i].reportedAddress));
+        }
+        for (uint32_t i = 0; i < counts.vendorInfoCount && i < vendors.size(); ++i) {
+            CYP_LOGE(kTag, "  first fault vendor[%u] \"%s\" code=0x%llx data=0x%llx", i, vendors[i].description,
+                     static_cast<unsigned long long>(vendors[i].vendorFaultCode),
+                     static_cast<unsigned long long>(vendors[i].vendorFaultData));
+        }
+    }
     for (uint32_t i = 0; i < counts.addressInfoCount && i < addrs.size(); ++i) {
         if (addrs[i].reportedAddress != 0) out.push_back(addrs[i].reportedAddress);
     }
@@ -2911,6 +3128,8 @@ VkCommandBuffer VkContext::begin_one_time_commands() {
 
 void VkContext::end_one_time_commands(VkCommandBuffer cmd) {
     vkEndCommandBuffer(cmd);
+    // One-time work can read CPU-written shared buffers: flush first, as before every submit.
+    flush_noncoherent_host_writes();
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
     si.pCommandBuffers = &cmd;

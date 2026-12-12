@@ -132,10 +132,11 @@ bool is_preamble(uint16_t op) {
 
 }  // namespace
 
-bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
+bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats, bool allow_image_write) {
     if (words.size() < 5 || words[0] != kSpirvMagic) return false;
     const uint32_t bound = words[3];
     if (bound == 0 || bound > (1u << 24)) return false;
+    bool has_image_write = false;  // 0.1.311: a module that executes OpImageWrite (bloom / HDR imageStore)
 
     struct Inst {
         uint32_t at;
@@ -171,6 +172,7 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         auto w = [&](uint32_t k) -> uint32_t { return k < wc ? words[i + k] : 0; };
         auto id_ok = [&](uint32_t id) { return id != 0 && id < bound; };
         if (op == kOpFunction) in_fn = true;
+        if (op == kOpImageWrite) has_image_write = true;
         insts.push_back({static_cast<uint32_t>(i), op, wc, in_fn});
         const int32_t idx = static_cast<int32_t>(insts.size() - 1);
         if (op == kOpExtInstImport && wc >= 3) {
@@ -550,11 +552,26 @@ bool relax_precision_spirv(std::vector<uint32_t>& words, RelaxStats* stats) {
         deco.push_back(id);
         deco.push_back(kDecorationRelaxedPrecision);
     }
+    // Bloom / HDR safety (0.1.311): a module that executes OpImageWrite computes the texels it stores, and fp16
+    // overflow there is Inf/NaN in the HDR target (the bloom pyramid). The forward value-range rule cannot see it:
+    // a bloom value in fp32 range but above fp16's 65504 is wide in no source the rule follows (image results are
+    // data, not wide sources). Such a module stays fp32 unless the caller opts in (an explicit tag listing in
+    // maybe_relax_precision below; the MetalFX loader does not opt in, so its upscale/RCAS shaders stay fp32 too).
+    // The stats still count the candidates, so the log line names the shader and says why nothing was relaxed.
+    // NOTE (follow-up, not done here): a finite clamp before OpStore to fragment outputs / OpImageWrite texels
+    // (NaN -> 0, clamp to [-65000, 65000] via GLSL.std.450 NClamp, OpExecutionMode SignedZeroInfNanPreserve with
+    // VK_KHR_shader_float_controls requested) would let imageStore modules relax safely. This pass's only rewrite
+    // is inserting OpDecorate words in the preamble (insert_at above, words.insert below); it has no function-body
+    // rewriter, no fresh-ID allocator (bound is words[3]), no OpExecutionMode emission and no GLSL import
+    // guarantee, and the metal runtime requests no float-controls features anywhere — a clamp needs all of that
+    // first, plus a cache bump of its own.
+    if (has_image_write && !allow_image_write) deco.clear();
     if (stats) {
         stats->candidates = candidates;
         stats->relaxed = static_cast<uint32_t>(deco.size() / 3);
         stats->kept_range = kept_range;
         stats->kept_sink = kept_sink;
+        stats->image_write = has_image_write;
     }
     if (deco.empty()) return true;
     words.insert(words.begin() + static_cast<std::ptrdiff_t>(insert_at), deco.begin(), deco.end());
@@ -569,6 +586,8 @@ void set_relaxed_precision(bool on, const char* filter) {
     auto flush = [&] {
         if (word == "fs") g_relax_fs = true;
         else if (word == "cs") g_relax_cs = true;
+        else if (word == "all") g_relax_fs = g_relax_cs = true;
+        else if (word == "fragment-safe") g_relax_fs = true;  // 0.1.311: fragment shaders only, compute stays fp32
         else if (!word.empty()) g_relax_tags.push_back(word);
         word.clear();
     };
@@ -583,9 +602,9 @@ void set_relaxed_precision(bool on, const char* filter) {
     for (const std::string& t : g_relax_tags) tags += " " + t;
     CYP_LOGW(kTag, "RelaxedPrecision (P3) %s: %s%s%s%s -- experiment, fp16 math where results never reach coordinates, "
              "addresses, comparisons or depth and are not computed from integers, gl_FragCoord or constants fp16 "
-             "does not hold", on ? "on" : "off", g_relax_fs ? "every fragment shader; " : "",
+             "does not hold%s", on ? "on" : "off", g_relax_fs ? "every fragment shader; " : "",
              g_relax_cs ? "every compute shader; " : "", g_relax_tags.empty() ? "" : "shaders",
-             tags.c_str());
+             tags.c_str(), g_relax_cs ? "" : " (compute off by default since 0.1.311: fp16 overflow in bloom/imageStore writes)");
 }
 
 void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& spirv) {
@@ -599,7 +618,9 @@ void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& sp
         if (!listed && !(fn.stage == ShaderStage::Fragment ? g_relax_fs : g_relax_cs)) return;
     }
     RelaxStats st;
-    if (!relax_precision_spirv(spirv, &st)) {
+    // An explicitly tag-listed shader is the one case where a module executing OpImageWrite is relaxed anyway:
+    // the developer asked for that shader by hash. Every other imageStore module stays fp32 (0.1.311).
+    if (!relax_precision_spirv(spirv, &st, listed)) {
         CYP_LOGW(kTag, "RelaxedPrecision %s (%s): the SPIR-V did not parse, left as it is", tag.c_str(),
                  fn.name.c_str());
         return;
@@ -612,8 +633,9 @@ void maybe_relax_precision(const MetallibFunction& fn, std::vector<uint32_t>& sp
     // as before, so a shader with relaxed > 0 still appears early in the run.
     if (listed || n <= 64 || n % 256 == 0 || (st.candidates > 0 && st.relaxed == 0)) {
         CYP_LOGI(kTag, "RelaxedPrecision %s (%s): %u of %u float operations fp16 (%u kept 32-bit by value range, "
-                 "%u kept 32-bit by sink use) | totals: %llu shaders, %llu of %llu",
+                 "%u kept 32-bit by sink use%s) | totals: %llu shaders, %llu of %llu",
                  tag.c_str(), fn.name.c_str(), st.relaxed, st.candidates, st.kept_range, st.kept_sink,
+                 st.image_write ? ", imageStore module left fp32" : "",
                  static_cast<unsigned long long>(n),
                  static_cast<unsigned long long>(done), static_cast<unsigned long long>(cand));
     }

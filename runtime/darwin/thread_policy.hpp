@@ -24,13 +24,16 @@ namespace cyport::darwin {
 // from whichever thread created them.
 void set_runtime_thread_policy(bool enabled);
 
-// D4b - NEW DEFAULT since 0.1.303 (was an experiment, default false). Threads that ask for QoS USER_INTERACTIVE
-// (0x21) or USER_INITIATED (0x19) - in this game GameThread and redDispatcher1-7 - and the runtime threads under
-// D4a are bound to the big cores: every core except the slowest class, found at run time from
-// /sys/devices/system/cpu/cpuN/cpufreq/cpuinfo_max_freq (or cpu_capacity), intersected with the cores the process
-// may use (its cpuset / the launcher's CPU mask). A thread that later asks for a lower class is unbound again.
-// Threads the game creates from a bound thread start unbound. apply_ab_switches() hardcodes this on: the launcher
-// toggle is overridden and there is no opt-out yet (0.1.303).
+// D4b - Launcher toggle (0x1000) since 0.1.311 (was hardcoded ON with no opt-out in 0.1.303, default false before
+// that). Threads that ask for QoS USER_INTERACTIVE (0x21) or USER_INITIATED (0x19) - in this game GameThread and
+// redDispatcher1-7 - and the runtime threads under D4a are bound to the big cores: every core except the slowest
+// class, when that class is a little cluster, found at run time from /sys/devices/system/cpu/cpuN/cpufreq/
+// cpuinfo_max_freq (or cpu_capacity), the MIDR part number (regs/identification/midr_el1, /proc/cpuinfo fallback)
+// and cpu_capacity, intersected with the cores the process may use (its cpuset / the launcher's CPU mask). On an
+// all-big-core SoC (Dimensity 9400/9400+: no cluster under 2.20 GHz, no efficiency-core part, and the capacity
+// test only votes when the slowest cluster's core type is unreadable) every core counts as big and no
+// sched_setaffinity happens at all, so ADPF and Android EAS schedule across all of them. A thread that later asks
+// for a lower class is unbound again. Threads the game creates from a bound thread start unbound.
 void set_big_core_affinity(bool enabled);
 
 // D4c - EXPERIMENT (default 0 = the cores the process may use: its cpuset and the launcher's "CPU cores" mask, which
@@ -40,11 +43,14 @@ void set_big_core_affinity(bool enabled);
 // processorCount / activeProcessorCount through darwin_reported_cpu_count(). Values above 256 are clamped.
 void set_reported_cpu_count(int count);
 
-// D2 - EXPERIMENT (default false). sched_yield is staged per thread: the first calls of a run of consecutive calls
+// D2 - DEFAULT since 0.1.311 (was an experiment, default false; 0.1.302 hardcoded it on while the log line
+// reported the flag bit). sched_yield is staged per thread: the first calls of a run of consecutive calls
 // from one call site pause ~300 ns in user space (no system call), the next ones call sched_yield, and from the 65th
-// call on each one sleeps 50 us. false = every call is a plain sched_yield (counted in both modes; the "Darwin yield"
-// log line shows the calls of each stage and the call sites of long runs). Wired to the launcher toggle since 0.1.303
-// (0.1.302 hardcoded it on while the log line reported the flag bit); first run with launcher flags 0x0 turns it off.
+// call on each one sleeps 50 us. The launcher toggle (0x2000) is kept as an explicit enable but no longer gates it:
+// apply_ab_switches() turns it on unconditionally, and the Darwin default is on too, so a run with launcher flags
+// 0x0 keeps staged yield. false = every call is a plain sched_yield (counted in both modes; the "Darwin yield"
+// log line shows the calls of each stage and the call sites of long runs). There is no opt-out short of a rebuild:
+// the toggle bit (0x2000) can only turn on what is already on.
 void set_staged_yield(bool enabled);
 
 // One line with every switch, and the CPU layout, written to the log file once it is open. The setters do NOT call
@@ -61,7 +67,8 @@ void apply_runtime_thread_policy(const char* role);
 // affinity experiment, drops a big-core binding inherited from the thread that created them. No-op otherwise.
 void reset_inherited_affinity();
 
-// The CPU count the game is told (the override, or the cores the process may use: device::usable_cpu_count()).
+// The CPU count the game is told (the override, or the cores the process may use: device::usable_cpu_count() —
+// narrowed to the big cores inside the cpuset when big-core affinity is on and genuinely restricts the pool, 0.1.311).
 int reported_cpu_count();
 // true while the launcher's experiment override decides that count.
 bool reported_cpu_count_is_override();

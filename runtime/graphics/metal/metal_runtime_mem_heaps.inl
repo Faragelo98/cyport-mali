@@ -36,6 +36,42 @@
 // CPU-writes after creation — and aliasing stays off by default: the word "alias" in the marker is what makes
 // makeAliasable give memory back to the heap, so no new resource is ever placed over a live aliasable one unless
 // the player opts in. The "Heap makeAliasable" / "Heap alias use" lines say what the game aliases with what.
+// --- Heap-slab growth serialisation (Task 4, spec item 2) ----------------------------------------
+// VkContext::allocate_block's fast path carves a slice from an existing 64 MiB slab, but when every slab of a
+// memory type is dry it grows one (grow_heap_slab: a vkAllocateMemory outside heap_slab_mtx_, tens of ms).
+// heapmem::place already holds g_mtx, so heap placements cannot race each other — but texmem::make_block runs
+// outside g_mtx, so several redDispatcher threads making texture blocks at once each grew their own slab
+// (spec frame 579: 5 parallel 64 MiB slab allocs, 207 ms hitch). One mutex around every allocate_block call
+// from this file means the second thread finds the slab the first one grew and carves from it instead of
+// allocating its own. Lock order: heapmem takes it under g_mtx; texmem takes it with no heap lock held and
+// releases it before taking g_init_mtx for the block's fill, so no cycle (nothing takes g_mtx under it).
+// The reserve thread's pre-growth (VkContext::heap_slabs_tick, one slab per dry type per tick) is unchanged;
+// this only serialises the fallback when a burst outruns it. Counters feed the "Heap memory" line.
+std::mutex g_slab_grow_mtx;
+std::atomic<uint64_t> g_slab_serial_calls{0}, g_slab_serial_waited{0}, g_slab_serial_wait_ns{0},
+    g_slab_serial_hold_ns{0};
+std::atomic<uint32_t> g_slab_grow_inflight{0};
+
+bool allocate_block_serialized(VkDeviceSize size, uint32_t mem_type, VkDeviceMemory& mem, VkDeviceSize& base,
+                               bool& slab_backed, VkDeviceSize align) {
+    const uint32_t inflight = g_slab_grow_inflight.fetch_add(1, std::memory_order_relaxed);
+    const int64_t t0 = mono_now_ns();
+    bool ok = false;
+    {
+        std::lock_guard lk(g_slab_grow_mtx);
+        const int64_t t1 = mono_now_ns();
+        if (inflight > 0) {  // another thread was already inside allocate_block (likely growing a slab)
+            g_slab_serial_waited.fetch_add(1, std::memory_order_relaxed);
+            g_slab_serial_wait_ns.fetch_add(static_cast<uint64_t>(t1 - t0), std::memory_order_relaxed);
+        }
+        ok = g_vk->allocate_block(size, mem_type, mem, base, slab_backed, align);
+        g_slab_serial_hold_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - t1), std::memory_order_relaxed);
+    }
+    g_slab_grow_inflight.fetch_sub(1, std::memory_order_relaxed);
+    g_slab_serial_calls.fetch_add(1, std::memory_order_relaxed);
+    return ok;
+}
+
 namespace heapmem {
 
 constexpr VkDeviceSize kChunk = 32ULL << 20;
@@ -152,7 +188,9 @@ struct RetireEntry {
     bool alias = false;       // true: makeAliasable (resource still alive in g_placed); false: a freed range
     uint64_t handle = 0;      // alias entries: the resource's handle (liveness check at drain time)
 };
-std::vector<RetireEntry> g_retire;  // under g_mtx; drained by place() / give_back() / make_aliasable()
+std::vector<RetireEntry> g_retire;  // under g_mtx; drained by place() / give_back() / make_aliasable(), by the
+// ~10 s drain in log_stats() (Task 4: a burst of makeAliasable calls no longer waits for the next resource creation
+// to become reusable), and — once wired — by drain_retired() from the GPU completion thread (see below).
 constexpr size_t kRetireMax = 8192;  // makeAliasable entries at once; freed entries bypass it (proven tickets)
 
 // Removes g_retire[i] by moving the last element into its place (a plain pop when it is the last: a
@@ -419,9 +457,10 @@ void retire_apply_locked(RetireEntry& e) {
 // Sweeps the retirement queue (caller holds g_mtx): entries whose ticket the GPU passed are applied. Called by
 // place() (before taking a range), give_back() and make_aliasable(), so a queued range becomes reusable on the
 // next resource creation or release after its ticket is ready — and a freed range, whose ticket reap already
-// proved, is applied in the same call that enqueued it. An alias entry is dropped, not applied, when its resource
-// no longer holds that exact range (destroyed meanwhile: the freed entry already returned it; the handle reused
-// for a different range: unplace_locked already returned it).
+// proved, is applied in the same call that enqueued it. log_stats() drains too (Task 4), so a ready range waits
+// at most one ~10 s window even when the game stops creating resources. An alias entry is dropped, not applied,
+// when its resource no longer holds that exact range (destroyed meanwhile: the freed entry already returned it;
+// the handle reused for a different range: unplace_locked already returned it).
 void drain_retired_locked() {
     for (size_t i = 0; i < g_retire.size();) {
         RetireEntry& e = g_retire[i];
@@ -440,6 +479,21 @@ void drain_retired_locked() {
         retire_erase_locked(i);
         retire_apply_locked(done);
     }
+}
+
+// Drain entry for the GPU completion thread (cyp-mtl-done, Task 4): takes g_mtx and returns ranges whose ticket
+// the GPU passed, so a burst of makeAliasable calls does not wait for the next resource creation (or the ~10 s
+// drain in log_stats) to become reusable. NOT wired yet: the completion thread lives in
+// metal_runtime_submit_completion.inl, which Task 4 does not own — wire one call right after g_completed_seq
+// advances there. Safe to call from any thread; cheap when the queue is empty (and a no-op before anything was
+// ever placed). No timeline-semaphore value is involved: the RetireTicket's seq_target already is the submitted
+// sequence the GPU must pass, which is what the spec's last_used_timeline / completed_timeline pair would carry —
+// a queue timeline semaphore to wait on does not exist yet (submit_commit.inl: the vkWaitForFences loop
+// replacement is still future work), so there is nothing to migrate the ticket to.
+void drain_retired() {
+    if (!g_any.load(std::memory_order_relaxed) || !g_vk) return;
+    std::lock_guard lk(g_mtx);
+    drain_retired_locked();
 }
 
 // Enqueues a freed range with its release's ticket (caller holds g_mtx). The ticket is already proven by reap,
@@ -522,7 +576,7 @@ bool place(void* ctx, const vk::MemoryPlaceRequest& r, vk::MemoryPlacement& out)
         const VkDeviceSize remain = h.declared > h.block_bytes ? h.declared - h.block_bytes : 0;
         const VkDeviceSize bsize = std::max(std::min(h.chunk, remain), round_up(size, kPage));
         auto nb = std::make_unique<Block>();
-        if (!g_vk->allocate_block(bsize, r.mem_type, nb->mem, nb->base, nb->slab_backed, align)) {
+        if (!allocate_block_serialized(bsize, r.mem_type, nb->mem, nb->base, nb->slab_backed, align)) {
             ++g_st.fb_alloc;
             return false;
         }
@@ -855,6 +909,10 @@ void log_stats(double secs) {
     size_t retire_pending = 0;
     {
         std::lock_guard lk(g_mtx);
+        // (Task 4) the other drains are place() / give_back() / make_aliasable(): if the game stopped creating
+        // resources, ranges whose ticket the GPU passed would sit queued — and the heap keep growing new blocks —
+        // until the next creation. Drain here too, so a ready range waits at most one ~10 s window.
+        if (g_any.load(std::memory_order_relaxed)) drain_retired_locked();
         s = g_st;
         retire_pending = g_retire.size();
     }
@@ -869,7 +927,8 @@ void log_stats(double secs) {
              "aliasable resource (%.1f MiB), %llu blocks freed, %llu ranges zeroed before reuse (%.1f MiB), dirty "
              "ranges marked %llu (%.1f MiB), claimed by a new texture %llu (%.1f MiB) | retire queue %zu ranges "
              "waiting, %llu drained, %llu refused (queue full) | slabs %llu (%.1f MiB, free %.1f MiB), carved %llu "
-             "(%.1f MiB), direct %llu (%.1f MiB), drained %llu | own allocation instead: %llu not from an automatic "
+             "(%.1f MiB), direct %llu (%.1f MiB), drained %llu, slab alloc serialized %llu (%llu waited, %.1f ms "
+             "held, %.1f ms waited) | own allocation instead: %llu not from an automatic "
              "heap or placement off, %llu dedicated required, %llu block allocation failed, %llu map failed, %llu no "
              "zeroing buffer (driver prefers dedicated %llu x)%s",
              secs,
@@ -887,7 +946,12 @@ void log_stats(double secs) {
              static_cast<unsigned long long>(slabs.slabs), mib(slabs.slab_bytes), mib(slabs.free_bytes),
              static_cast<unsigned long long>(slabs.carved), mib(slabs.carved_bytes),
              static_cast<unsigned long long>(slabs.direct), mib(slabs.direct_bytes),
-             static_cast<unsigned long long>(slabs.drained), static_cast<unsigned long long>(s.fb_heap),
+             static_cast<unsigned long long>(slabs.drained),
+             static_cast<unsigned long long>(g_slab_serial_calls.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_slab_serial_waited.load(std::memory_order_relaxed)),
+             static_cast<double>(g_slab_serial_hold_ns.load(std::memory_order_relaxed)) * 1e-6,
+             static_cast<double>(g_slab_serial_wait_ns.load(std::memory_order_relaxed)) * 1e-6,
+             static_cast<unsigned long long>(s.fb_heap),
              static_cast<unsigned long long>(s.fb_dedicated), static_cast<unsigned long long>(s.fb_alloc),
              static_cast<unsigned long long>(s.fb_map), static_cast<unsigned long long>(s.fb_zero_buf),
              static_cast<unsigned long long>(s.prefers_dedicated),
@@ -1014,13 +1078,15 @@ bool place_locked(const vk::MemoryPlaceRequest& r, VkDeviceSize size, VkDeviceSi
 }
 
 // A new block of memory type `type` with its zeroing buffer (outside g_mtx: the allocation can take tens of ms).
+// Its allocate_block is serialised with heapmem::place's (allocate_block_serialized, Task 4): without it several
+// threads making blocks at once each grew their own 64 MiB slab.
 // A slab-backed block starts life holding a destroyed resource's data, not zeros (fresh device memory is zero;
 // a reused slab is not), so the whole block is filled in the init batch before any texture is placed in it —
 // the fill is recorded here, ahead of the textures' create ops, and runs before any of them can be read.
 std::unique_ptr<Block> make_block(uint32_t type) {
     auto b = std::make_unique<Block>();
     b->type = type;
-    if (!g_vk->allocate_block(kBlock, type, b->mem, b->base, b->slab_backed, vk::VkContext::kHeapSlabAlign)) return nullptr;
+    if (!allocate_block_serialized(kBlock, type, b->mem, b->base, b->slab_backed, vk::VkContext::kHeapSlabAlign)) return nullptr;
     VkDevice dev = g_vk->device();
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = kBlock;

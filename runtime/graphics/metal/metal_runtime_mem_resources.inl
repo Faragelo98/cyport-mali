@@ -645,10 +645,19 @@ CypMTLBuffer* new_mtl_buffer(CypMTLDevice* dev, uint64_t len, uint64_t opts, uin
         // speed (ordinary cached memory on a Mac); where it only writes it asks for WriteCombined itself (5 buffers
         // against 431 default ones in log 225127). Up to 0.1.127 every buffer took the first host-visible type,
         // which on Turnip is write-combined, so each CPU read of such a buffer went to RAM past the caches. The
-        // cached type asked for here is also coherent (no flush / invalidate calls); a driver without one gets the
-        // old type back (create_buffer's fallback). "Memory types" in the log says which types exist. An A/B run of
-        // 0.1.128 showed no measurable difference in frame time either way (docs/optimization-audit-3.md); the cached
-        // type stays because it is what the game asked for.
+        // cached type asked for here is coherent on Turnip, but NOT on Mali: there it is the non-coherent
+        // HOST_CACHED type 1 (0.1.311 task 3), and its CPU/GPU visibility comes from explicit maintenance —
+        // VkContext flushes all such buffers before every vkQueueSubmit and invalidates the ranges a command
+        // buffer's GPU work wrote when it completes (see cb_note_gpu_write, submit_batch_flush_locked). A driver
+        // without a cached type gets the old coherent type back (create_buffer's fallback). "Memory types" in the
+        // log says which types exist. An A/B run of 0.1.128 showed no measurable difference in frame time either
+        // way (docs/optimization-audit-3.md); the cached type stays because it is what the game asked for.
+        // 0.1.312 hotfix 2: the Task 3 selection is reverted for general buffers — on Mali the non-coherent
+        // type 1 black-screened on boot (a missed flush leaves the GPU reading zeroed / stale memory), so
+        // create_buffer no longer takes the cached-type priority path and Shared buffers land on the
+        // coherent type 0 again. The HOST_CACHED request below stays as a hint (a driver with a
+        // coherent+cached type still gets it, as on Turnip); the flush / invalidate plumbing stays in place,
+        // inert while every buffer is coherent.
         //
         // Private (phase 3 M2): device-local memory without a host mapping. The game never reads or writes Private
         // contents from the CPU (-contents of a Private buffer: 0 calls in log 010740), Metal returns nil for it, and
@@ -814,6 +823,19 @@ void* texdesc_buf(objc::ObjcClass*, objc::SEL, uint64_t fmt, uint64_t width, uin
 }
 void texdesc_set_usage(CypMTLTextureDescriptor* d, objc::SEL, uint64_t u) { if (d) d->usage = u; }
 
+// Did create_image back `img` with lazily-allocated memory? Repeats create_image's own selection
+// (find_memory_type over the image's memoryTypeBits, DEVICE_LOCAL) and reports the chosen type's flags.
+// Used by the transient-attachment log below: a driver that reports every type in the bits silently falls
+// back to ordinary device-local memory for a transient image (still correct, just not saved).
+bool image_memory_is_lazy(VkImage img) {
+    if (!g_vk || img == VK_NULL_HANDLE) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(g_vk->device(), img, &req);
+    const uint32_t type = g_vk->find_memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    return type != UINT32_MAX &&
+           (g_vk->memory_type_flags(type) & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) != 0;
+}
+
 // [MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] sets this around dev_new_texture() so a
 // texture buffer aliases the given buffer memory instead of owning its own.
 thread_local CypMTLBuffer* t_tbuf_backing = nullptr;
@@ -835,20 +857,25 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
     tex->sample_count = desc->sample_count ? desc->sample_count : 1;
     tex->resource_options = desc->resource_options;
     tex->usage = desc->usage;
-    if (((desc->resource_options >> 4) & 0xF) == 3) {
+    const bool is_memoryless = ((desc->resource_options >> 4) & 0xF) == 3;
+    uint32_t memoryless_n = 0;  // counting number of this memoryless texture (0 = not memoryless)
+    if (is_memoryless) {
         // MTLStorageModeMemoryless: on Apple's tile GPUs the texture lives only in tile memory. The Vulkan twin is a
         // TRANSIENT_ATTACHMENT image in LAZILY_ALLOCATED memory (Turnip lists such a type), which saves its memory
         // but forbids copies and clears outside a render pass. Store actions are already DONT_CARE for these, so
         // only memory is at stake. Counted first: whether the game creates them at all (docs/performance.md).
+        // 0.1.311 task 5: the transient creation itself is below (usage + placer); a memoryless texture from an
+        // MTLHeap keeps an ordinary image, because heap memory is not lazily allocated.
         static std::atomic<uint32_t> s_memoryless{0};
         static std::atomic<uint64_t> s_memoryless_bytes{0};
         const uint32_t n = s_memoryless.fetch_add(1, std::memory_order_relaxed) + 1;
+        memoryless_n = n;
         const uint64_t sz = static_cast<uint64_t>(tex->width) * tex->height * tex->array_length *
                             std::max<uint64_t>(1, tex->sample_count) * 4;
         const uint64_t bytes = s_memoryless_bytes.fetch_add(sz, std::memory_order_relaxed) + sz;
         if (n <= 8 || (n & (n - 1)) == 0) {
             CYP_LOGI(kTag, "Memoryless texture #%u: %s %llux%llu x%llu samples %llu usage=0x%llx (all so far ~%.1f MiB "
-                     "at 4 B/px); created as an ordinary image", n, mtl_pixel_format_name(desc->pixel_format),
+                     "at 4 B/px)", n, mtl_pixel_format_name(desc->pixel_format),
                      static_cast<unsigned long long>(tex->width), static_cast<unsigned long long>(tex->height),
                      static_cast<unsigned long long>(tex->array_length),
                      static_cast<unsigned long long>(tex->sample_count), static_cast<unsigned long long>(desc->usage),
@@ -905,7 +932,10 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
         }
     }
     if (g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkFormat vk_fmt = mtl_pixel_format_to_vk(desc->pixel_format);
+        // 0.1.312 hotfix 4: the 16-bit UNORM/SNORM -> SFLOAT remap applies only when the guest marks the texture
+        // RenderTarget (MTLTextureUsage 0x4). A non-RT texture keeps its native VkFormat (77/78/91/92) so a
+        // copyFromBuffer upload of raw uint16/int16 texels is not reinterpreted as half-floats.
+        VkFormat vk_fmt = mtl_pixel_format_to_vk(desc->pixel_format, (desc->usage & 0x4) != 0);
         // Lossy BC -> ASTC transcode (0.1.308): eligible textures are created in the ASTC 4x4 format of
         // their Kind instead of the decoded RGBA format, so they stay compressed on the GPU. The uploads
         // transcode into them (setup_register.inl); eligibility is decided here, once, so every later user
@@ -931,11 +961,13 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
         // render into textures created without RenderTarget (0x4), and only Metal validation rejects it (render passes
         // log such textures once per format and usage, see cb_render_encoder_impl). Until 0.1.214 it was set for every
         // format, BC ones included, which is invalid usage.
+        bool attachment_ok = false;  // the format can be an attachment (used by the transient decision below)
         {
             const VkFormatFeatureFlags feat = vk_format_features(vk_fmt);
             const VkFormatFeatureFlags need =
                 is_depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-            if (feat & need) {
+            attachment_ok = (feat & need) != 0;
+            if (attachment_ok) {
                 u |= is_depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             } else if (desc->usage & 0x4) {
                 static std::mutex s_mtx;
@@ -950,6 +982,23 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
                              static_cast<int>(vk_fmt), is_depth ? "depth/stencil" : "color");
                 }
             }
+        }
+        // 0.1.311 task 5 (TBDR): a Memoryless texture is attachment-only by Metal contract — never sampled,
+        // never copied, contents undefined between passes (its store actions are already DONT_CARE) — so it
+        // is created as a TRANSIENT_ATTACHMENT image. The usage must then be attachment-only (a transient
+        // image combines only with attachment / input-attachment usage), so the sampled / transfer bits the
+        // base usage carries are dropped, and STORAGE_BIT is never granted for it (want_storage below is
+        // suppressed: Metal forbids storage use of memoryless textures). Heap-placed memoryless textures
+        // stay ordinary: a heap's memory is not lazily allocated, and binding a transient image into it
+        // would fail the image's memoryTypeBits. Whether the driver actually backs it lazily is logged
+        // after creation (image_memory_is_lazy): create_image already keeps lazily-allocated images out
+        // of the suballocator (dedicated allocation), and the init-batch zero fill never registers for
+        // one (no suballoc range, no heap range) — correct, because a fill outside a render pass is
+        // illegal on lazily-allocated memory and the contents are undefined anyway.
+        const bool transient_att = is_memoryless && attachment_ok && heapmem::t_heap == nullptr;
+        if (transient_att) {
+            u = (is_depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
+                VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
         }
         VkImageAspectFlags view_aspect = !is_depth ? VK_IMAGE_ASPECT_COLOR_BIT
                                          : (vk_fmt == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -984,8 +1033,13 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
         // uncompressed (log_image_compression: usage 0x1f -> NONE); only images the guest does not mark
         // ShaderWrite get AFBC. See metal_runtime_bcn.inl for the scratch decode that replaced the
         // deferral for BC textures.
+        // 0.1.312 hotfix 1 reverts the 0.1.311 task 5 re-introduction of the deferral (lazy promotion):
+        // bindless storage slots (65536 slots) and child newTextureView objects do not reliably trigger
+        // the promotion hooks, so compute writes could again point at fallback/stale images — the same
+        // black-screen failure as 0.1.301. STORAGE_BIT is restored at creation; AFBC goes back to NONE
+        // on ShaderWrite render targets. That is the accepted trade for boot.
         bool want_storage = (desc->usage & 0x22) && !is_depth && tex->sample_count <= 1 &&
-                            format_supports_storage(storage_fmt);
+                            format_supports_storage(storage_fmt) && !transient_att;
         VkImageCreateFlags img_flags = is_cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u;
         // Both members of an sRGB / UNORM pair: Metal views between them without MTLTextureUsagePixelFormatView. Until
         // 0.1.214 only sRGB images were MUTABLE_FORMAT, so an sRGB view of a UNORM image kept the image format and
@@ -1039,6 +1093,13 @@ void* dev_new_texture(CypMTLDevice* dev, objc::SEL, CypMTLTextureDescriptor* des
                 reinterpret,
                 heapmem::t_heap ? &placer : pooled ? &pool : nullptr)) {
             log_image_compression(tex->vk_img.image, vk_fmt, u, view_aspect, desc->pixel_format);
+            if (transient_att && (memoryless_n <= 8 || (memoryless_n & (memoryless_n - 1)) == 0)) {
+                CYP_LOGI(kTag, "Memoryless texture #%u: TRANSIENT_ATTACHMENT, memory type lazily allocated: %s",
+                         memoryless_n,
+                         image_memory_is_lazy(tex->vk_img.image)
+                             ? "yes"
+                             : "NO (driver did not restrict memoryTypeBits to lazy types; ordinary device-local memory)");
+            }
             tex->array_view = is_3d ? VK_NULL_HANDLE
                                     : create_2d_array_view(tex->vk_img.image, vk_fmt, view_aspect,
                                                            tex->vk_img.mip_levels, tex->vk_img.array_layers, 0, 0,
@@ -1175,7 +1236,9 @@ uint64_t tex_allocated_size(CypMTLTexture* t, objc::SEL) {
 }
 void* tex_new_view(CypMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSRange levels, NSRange slices) {
     auto* v = static_cast<CypMTLTexture*>(objc::alloc_object(g_cls_texture, sizeof(CypMTLTexture)));
-    if (fmt) audit_format_use(fmt, 8u | 1u, "newTextureView");
+    // 0.1.312 hotfix 4: a view of a render-target parent is remapped like the parent (bit2); a view of a non-RT
+    // parent keeps the native format, matching the image the parent was created with.
+    if (fmt) audit_format_use(fmt, 8u | 1u | (t && (t->usage & 0x4) ? 4u : 0u), "newTextureView");
     if (t) {
         *v = *t;
         v->mtl_pixel_format = fmt ? fmt : t->mtl_pixel_format;
@@ -1186,7 +1249,7 @@ void* tex_new_view(CypMTLTexture* t, objc::SEL, uint64_t fmt, uint64_t type, NSR
     v->gpu_id = alloc_texture_id();
     objc::set_object_dtor(v, &mtl_texture_dtor);
     if (t && t->vk_img.image != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
-        VkFormat vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format);
+        VkFormat vk_fmt = mtl_pixel_format_to_vk(v->mtl_pixel_format, (t->usage & 0x4) != 0);
         // Lossy BC -> ASTC transcode (0.1.308): a view of a transcoded texture names the BC format, but
         // the image is ASTC — map the view's format to the image's ASTC format (the sRGB/UNORM twin
         // comes from the view's own sRGB-ness), so the view is in the image's format list.

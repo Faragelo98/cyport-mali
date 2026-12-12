@@ -258,7 +258,18 @@ bool translate_air_to_spirv(
 //      * Tighten BDA range to Android ARM64 39-bit user VA [8 GiB, 512 GiB); guard ClearBuffer/CopyBuffer & TexBuf writes.
 //      * Sign-extend <64-bit GEP dynamic indices in generic lower_gep (fixes ptr[-1] jumping +4 GiB to 0x60497c6900),
 //        exclude trunc/32-bit-wrapping ops from is_nonneg, and clamp root-relative dynamic word offsets to [-256M, +256M).
-constexpr uint32_t kShaderCacheVersion = 48;
+// v49: RelaxedPrecision (P3) bloom/HDR safety + non-linear-filterable 16-bit format remap (0.1.311):
+//      * P3 defaults to fragment-safe (compute shaders excluded; mode words "all" / "fragment-safe" in the
+//        cyport_relaxed_precision marker) and modules executing OpImageWrite stay fp32, so fp16 overflow can no
+//        longer put Inf/NaN into the bloom pyramid.
+//      * RG16 / RGBA16 UNORM/SNORM textures remap to their SFLOAT twins when the device cannot linear-filter the
+//        native format (Mali-G925), so linear samplers on them are defined again.
+// v50: Hotfix for the 0.1.312 black screen on boot: cache invalidation only, no translator change.
+//      The async render-PSO pool stays off by default (0.1.269 behaviour; the 0.1.310 flip-on is not
+//      in this tree) and no SPIR-V NaN-sanitize injection exists to guard (the FP16 clamp in
+//      spirv_relaxed.cpp is still a deferred follow-up, comment only). Bumping forces every shader
+//      to retranslate instead of reusing v49 entries built under a different default state.
+constexpr uint32_t kShaderCacheVersion = 50;
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of

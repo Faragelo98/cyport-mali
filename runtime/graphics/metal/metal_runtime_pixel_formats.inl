@@ -93,9 +93,62 @@ namespace bcn {
 VkFormat decoded_format(uint64_t mtl_fmt, VkFormat vk);  // metal_runtime_bcn.inl
 }
 
-VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt) {
+// 16-bit UNORM/SNORM formats the running device cannot linear-filter (Mali-G925: optimalTilingFeatures lacks
+// SAMPLED_IMAGE_FILTER_LINEAR_BIT, so a linear sampler on them is undefined and audit_format_use warns
+// no-LINEAR-FILTER): use the SFLOAT twin, which is filterable ([SFCB-W-T] on Mali-G925) and the same texel size,
+// so row pitches, block sizes and storage/image views are unchanged. Only when the LINEAR bit is actually missing:
+// on a device that filters the native format nothing changes. PixelFormatView / raw-integer views still work: the
+// remapped image's reinterpret class (vk::reinterpret_view_formats, k4/k8) already contains the native UNORM/SNORM
+// and UINT/SINT formats, so a view in one of those keeps the native format (tex_new_view's in_class check), and
+// integer formats are never linear-filtered in either API, so no sampler forcing is needed for them. The one case
+// this cannot cover is a same-format view asked in a native UNORM/SNORM format: it comes back SFLOAT (the mapping
+// is the single choke point, so image, view and PSO attachment always agree).
+// 0.1.312 hotfix 4: the remap applies ONLY to render targets (MTLTextureUsageRenderTarget, 0x4) and PSO
+// attachments (render_target = true). A raw upload (vkCmdCopyBufferToImage) copies bytes, so CPU-authored
+// UNORM/SNORM texel data in a NON-render-target texture would be reinterpreted as half-floats — 0.1.311 remapped
+// every texture and the 0.1.312 build boots to a black screen, so non-RT textures keep the native format and the
+// skip is logged once per format. A non-RT texture sampled with a linear sampler is still undefined on this
+// device (audit_format_use warns no-LINEAR-FILTER for it again); the sampler clamp that would force NEAREST for
+// those textures has no clean site — samplers are created per MTLSamplerState with no texture attached and bound
+// bindlessly (dev_new_sampler, metal_runtime_setup_register.inl) — see the follow-up in the hotfix report.
+VkFormat remap_unfilterable_16bit(VkFormat vk, bool render_target) {
+    VkFormat twin = VK_FORMAT_UNDEFINED;
+    switch (vk) {
+        case VK_FORMAT_R16G16_UNORM: case VK_FORMAT_R16G16_SNORM: twin = VK_FORMAT_R16G16_SFLOAT; break;
+        case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+            twin = VK_FORMAT_R16G16B16A16_SFLOAT; break;
+        default: return vk;
+    }
+    if (!g_vk || g_vk->physical_device() == VK_NULL_HANDLE) return vk;  // no device yet: native until one is known
+    if ((vk_format_features(vk) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0) return vk;
+    static std::mutex mtx;
+    static std::unordered_set<uint32_t> logged;
+    static std::unordered_set<uint32_t> skipped;
+    if (!render_target) {
+        std::lock_guard lock(mtx);
+        if (skipped.insert(static_cast<uint32_t>(vk)).second) {
+            CYP_LOGW(kTag, "Format remap skipped (0.1.312 hotfix 4): VkFormat %d has no SAMPLED_IMAGE_FILTER_LINEAR "
+                     "on this device but the texture is not a render target; keeping the native format so "
+                     "copyFromBuffer uploads stay raw uint16/int16 (sample it with a NEAREST sampler)",
+                     static_cast<int>(vk));
+        }
+        return vk;
+    }
+    {
+        std::lock_guard lock(mtx);
+        if (logged.insert(static_cast<uint32_t>(vk)).second) {
+            CYP_LOGW(kTag, "Format remap (0.1.311, render targets only since 0.1.312 hotfix 4): VkFormat %d has no "
+                     "SAMPLED_IMAGE_FILTER_LINEAR on this device; render-target textures use the SFLOAT twin "
+                     "VkFormat %d",
+                     static_cast<int>(vk), static_cast<int>(twin));
+        }
+    }
+    return twin;
+}
+
+VkFormat mtl_pixel_format_to_vk(uint64_t mtl_fmt, bool render_target) {
     // BC formats on a driver without BC: the uncompressed format the GPU decoder writes (metal_runtime_bcn.inl).
-    if (const auto* e = find_mtl_format(mtl_fmt)) return bcn::decoded_format(mtl_fmt, e->vk);
+    if (const auto* e = find_mtl_format(mtl_fmt)) return remap_unfilterable_16bit(bcn::decoded_format(mtl_fmt, e->vk), render_target);
     static std::atomic<uint32_t> warn{0};
     if (warn.fetch_add(1, std::memory_order_relaxed) < 20) {
         CYP_LOGW(kTag, "Unmapped MTLPixelFormat %llu -> RGBA8Unorm (add it to kMtlFormats)",
@@ -166,7 +219,9 @@ void audit_format_use(uint64_t mtl_fmt, uint32_t use, const char* where) {
         use &= ~s;
         s |= use;
     }
-    const VkFormat vk = mtl_pixel_format_to_vk(mtl_fmt);
+    const VkFormat vk = mtl_pixel_format_to_vk(mtl_fmt, (use & (4u | 16u)) != 0);  // 0.1.312 hotfix 4: the
+    // 16-bit UNORM/SNORM -> SFLOAT remap applies only to render targets (use bit2) and PSO attachments (bit4);
+    // sampled / view-only use keeps the native format, so the no-LINEAR-FILTER warning below fires for it again.
     const VkFormatFeatureFlags f = vk_format_features(vk);
     const bool depth = vk_format_is_depth(vk);
     std::string missing;

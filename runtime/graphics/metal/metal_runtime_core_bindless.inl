@@ -380,10 +380,16 @@ bool ensure_bindless_infra() {
             g_bc_forensic = true;
             CYP_LOGI(kTag, "GPU breadcrumbs: forensic in every run on Adreno 830 (open DEVICE_LOST hunt; slower)");
         }
+        // Sampled GPU profiling (Task 7): timestamps ride the existing breadcrumb query pool (g_ts_pool,
+        // kBcSlots slots, created by init_gpu_timestamps); no new pools. Only one frame in kProfileEvery is
+        // profiled (CypMTLCommandBuffer::profiled, metal_runtime_rec_cmd_buffer.inl), and the 10 s window
+        // prints the top-10 slowest units (log_gpu_slowest_top10) plus the existing "GPU top" rows.
         if (g_perf_diag || g_bc_forensic) {
             init_gpu_timestamps(dev);
         } else {
-            CYP_LOGI(kTag, "GPU timestamps off (launcher: performance diagnostics disabled): no GPU profile in the log");
+            CYP_LOGI(kTag, "GPU timestamps off (launcher: performance diagnostics disabled): no GPU profile in the log "
+                     "(on: sampled 1 frame in %u, top-10 slowest passes per 10 s window)",
+                     kProfileEvery);
         }
         // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
         if (g_bc_forensic) {

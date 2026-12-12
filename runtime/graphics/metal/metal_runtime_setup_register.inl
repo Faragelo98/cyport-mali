@@ -1715,6 +1715,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             xfer_begin_locked(be->cmd_buf, rb, re, wb, we);
             VkBufferCopy bc{soff, doff, sz};
             vkCmdCopyBuffer(be->cmd_buf->cmd, src->vk_buf.buffer, dst->vk_buf.buffer, 1, &bc);
+            // 0.1.311 task 3: the GPU wrote the destination; the CPU reads it after completion.
+            cb_note_gpu_write(be->cmd_buf, dst->vk_buf, doff, sz);
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "fillBuffer:range:value:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLBuffer* buf, NSRange range, uint8_t val) {
@@ -1754,6 +1756,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             if (ne && s_pattern.buffer != VK_NULL_HANDLE) {
                 vkCmdCopyBuffer(cmd, s_pattern.buffer, buf->vk_buf.buffer, ne, edges);
             }
+            // 0.1.311 task 3: the GPU wrote the range; the CPU reads it after completion.
+            cb_note_gpu_write(be->cmd_buf, buf->vk_buf, begin, end - begin);
         }));
     // Texture buffers (MTLTextureTypeTextureBuffer) have no VkImage: blits to/from them are linear copies
     // of `elems` elements over the backing buffer memory (Metal: origin.x / size.width in elements).
@@ -1986,6 +1990,15 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             vkCmdCopyBufferToImage(cb->cmd, src->vk_buf.buffer, dst->vk_img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                                    1, &bic);
         }
+        // 0.1.311 task 4 (wired by the task-4 wiring follow-up): a copyFromBuffer upload covering a whole
+        // (mip, layer) pair counts toward the texture's pending creation fill, exactly like a queued
+        // replaceRegion copy (pending_tex_zero_note_copy_locked's rule); the fill drops once every pair is
+        // covered. g_init_mtx is taken around the note only — the recording block above has closed, so no
+        // recording lock is held here. A partial upload simply does not count (the note checks coverage).
+        {
+            std::lock_guard init_lock(g_init_mtx);
+            pending_tex_zero_note_blit_locked(dst->vk_img.image, bic);
+        }
         log_video_sized_upload("blit copyFromBuffer->Tex", dst, ssize.width, ssize.height,
                                src->vk_buf.mapped ? static_cast<const uint8_t*>(src->vk_buf.mapped) + soff : nullptr, sbpr);
 
@@ -2016,6 +2029,13 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
             tbuf_copy(be, "copyFromTexBuf->Buffer", src->tbuf_vk, src->tbuf_vk_off + sorig.x * bpp,
                       src->tbuf_vk_off + src->tbuf_bytes, dst->vk_buf.buffer, doff, dst->vk_buf.size,
                       ssize.width * bpp);
+            // 0.1.311 task 3: the GPU wrote the readback destination; the CPU reads it after completion.
+            // Only when the copy could actually run (tbuf_copy skips the same cases silently).
+            if (be && be->cmd_buf && be->cmd_buf->cmd != VK_NULL_HANDLE && ssize.width != 0 &&
+                sorig.x * bpp + ssize.width * bpp <= src->tbuf_bytes &&
+                doff + ssize.width * bpp <= dst->vk_buf.size) {
+                cb_note_gpu_write(be->cmd_buf, dst->vk_buf, doff, ssize.width * bpp);
+            }
             return;
         }
         if (bcn::refuse_readback(src, "blit copyFromTexture:toBuffer:")) return;  // decoded BC texture (logged)
@@ -2086,6 +2106,8 @@ void register_metal_framework(loader::SymbolResolver& resolver, vk::VkContext* v
                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, back);
         set_layout(src->vk_img, back);
         transfer_barrier_out(cmd);
+        // 0.1.311 task 3: the GPU wrote the readback destination [doff, need); the CPU reads it after completion.
+        cb_note_gpu_write(be->cmd_buf, dst->vk_buf, doff, need - doff);
         static std::atomic<uint32_t> s_log{0};
         if (s_log.fetch_add(1, std::memory_order_relaxed) < 5) {
             CYP_LOGI(kTag, "Readback: copyFromTexture(%llux%llu fmt=%d mip=%u layer=%u) -> buffer+%llu",

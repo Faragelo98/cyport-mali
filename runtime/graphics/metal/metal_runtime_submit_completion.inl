@@ -99,6 +99,66 @@ void* adopt_cb_transient(CypMTLCommandBuffer* cb, objc::ObjcObject* obj, bool re
 
 void release_guest_block(void* raw);
 
+// --- Non-coherent HOST_CACHED write tracking (0.1.311 task 3) -----------------------------------------
+// A command buffer's GPU writes into non-coherent mapped buffers: the ranges the completion thread
+// invalidates once the fence says the GPU finished, before waitUntilCompleted can return and before the
+// completed handlers run. Only true GPU-write destinations are recorded (readbacks, blit copies / fills,
+// query-result copies): invalidating a buffer the CPU wrote after the submit-time flush would discard that
+// write, so merely-bound buffers (a dispatch's read-only inputs) must never land here. Recorded as aligned
+// VkMappedMemoryRanges at record time; the memory stays alive until the buffer's retire ticket (which covers
+// this command buffer) lets reap destroy it. A command buffer that dies uncommitted drops its entry in
+// cmd_buffer_dtor; a committed one hands it to its PendingCompletion at enqueue.
+struct CbGpuWritten {
+    std::vector<VkMappedMemoryRange> ranges;
+    bool overflow = false;  // > kGpuWrittenMaxRanges: the completion thread falls back to a global invalidate
+};
+std::mutex g_gpu_written_mtx;
+std::map<CypMTLCommandBuffer*, CbGpuWritten> g_cb_gpu_written;  // guarded by g_gpu_written_mtx
+constexpr uint32_t kGpuWrittenMaxRanges = 64;
+// Records [off, off+size) of `b` (a GPU write destination) for invalidation when `cb` completes. No-op for
+// coherent, unmapped, or device-local buffers. Called during recording, under the target's RecGuard.
+inline void cb_note_gpu_write(CypMTLCommandBuffer* cb, const vk::VkAllocatedBuffer& b, uint64_t off,
+                              uint64_t size) {
+    if (!cb || !g_vk || b.is_coherent || b.mapped == nullptr || b.backing_memory == VK_NULL_HANDLE ||
+        size == 0) {
+        return;
+    }
+    if (off >= b.size) return;
+    size = std::min<uint64_t>(size, b.size - off);
+    // A dedicated allocation ends exactly at backing_offset + backing_size; a sub-allocated / placed range
+    // does not, so its aligned end must stay inside the range (whole-memory fallback otherwise).
+    const VkDeviceSize alloc_end = b.memory != VK_NULL_HANDLE ? b.backing_offset + b.backing_size : 0;
+    VkMappedMemoryRange r{};
+    if (!g_vk->aligned_mapped_range(b.backing_memory, b.backing_offset + off, size, alloc_end, r)) return;
+    std::lock_guard lock(g_gpu_written_mtx);
+    CbGpuWritten& w = g_cb_gpu_written[cb];
+    if (w.overflow) return;
+    for (VkMappedMemoryRange& e : w.ranges) {
+        if (e.memory != r.memory) continue;
+        if (e.size == VK_WHOLE_SIZE || r.size == VK_WHOLE_SIZE) {
+            e.offset = 0;
+            e.size = VK_WHOLE_SIZE;
+            return;
+        }
+        if (r.offset <= e.offset + e.size && e.offset <= r.offset + r.size) {
+            const VkDeviceSize begin = std::min(e.offset, r.offset);
+            e.size = std::max(e.offset + e.size, r.offset + r.size) - begin;
+            e.offset = begin;
+            return;
+        }
+    }
+    if (w.ranges.size() >= kGpuWrittenMaxRanges) {
+        w.overflow = true;
+        static std::atomic<uint32_t> s_warn{0};
+        if (s_warn.fetch_add(1, std::memory_order_relaxed) < 4) {
+            CYP_LOGW(kTag, "GPU-written non-coherent ranges overflowed %u for a command buffer: its completion "
+                     "invalidates every non-coherent buffer instead", kGpuWrittenMaxRanges);
+        }
+        return;
+    }
+    w.ranges.push_back(r);
+}
+
 // A command buffer that dies without having been committed: drop what was queued for its completion, so that a
 // later command buffer at the same address does not inherit it. (A committed one has handed it to the completion
 // thread already.)
@@ -111,6 +171,12 @@ void cmd_buffer_dtor(objc::ObjcObject* o) {
                              // 32-slot map; no GPU work references the arena now (see scratch_erase).
     args_release_refs(cb);
     (void)take_cb_trace(cb);
+    {
+        // A command buffer that dies without having been committed drops its GPU-written ranges (a committed
+        // one handed them to its PendingCompletion at enqueue already).
+        std::lock_guard lock(g_gpu_written_mtx);
+        g_cb_gpu_written.erase(cb);
+    }
     const uint32_t kept = std::min(cb->keep_n.exchange(0, std::memory_order_acq_rel), CypMTLCommandBuffer::kKeepInline);
     for (uint32_t i = 0; i < kept; ++i) {
         if (objc::ObjcObject* k = cb->keep_inline[i]) {
@@ -150,6 +216,10 @@ struct PendingCompletion {
     VkFence fence = VK_NULL_HANDLE;
     CypMTLCommandBuffer* cb = nullptr;  // retained until the handlers ran
     CbSyncInfo sync;
+    // Non-coherent HOST_CACHED ranges this command buffer's GPU work wrote (0.1.311 task 3): invalidated
+    // once the fence says the GPU finished (see cb_note_gpu_write). Taken from g_cb_gpu_written at enqueue.
+    std::vector<VkMappedMemoryRange> gpu_written;
+    bool gpu_written_overflow = false;  // > kGpuWrittenMaxRanges: fall back to a global invalidate
 };
 std::mutex g_cq_mtx;
 std::condition_variable g_cq_cv;    // new work for the completion thread
@@ -653,6 +723,22 @@ void completion_thread_main() {
             s_batch_fence = pc.fence;
             s_batch_id = pc.batch;
         }
+        // 0.1.311 task 3 (non-coherent HOST_CACHED): the GPU's writes into these ranges are visible to the
+        // CPU only after an invalidate. It runs here, after the fence wait (the batch-covered entries after
+        // the first share that wait, so their ranges are covered too) and before g_completed_seq advances
+        // (waitUntilCompleted) and before the completed handlers run. Skipped when the fence never ran (no
+        // GPU work) or the wait failed.
+        if (status == 4 && pc.fence != VK_NULL_HANDLE && g_vk && g_vk->device() != VK_NULL_HANDLE) {
+            if (pc.gpu_written_overflow) {
+                // The recorded set overflowed: flush first (a CPU write made after the submit-time flush
+                // must reach RAM before any invalidate can drop its lines), then invalidate everything.
+                g_vk->flush_noncoherent_host_writes();
+                g_vk->invalidate_all_noncoherent_mapped();
+            } else if (!pc.gpu_written.empty()) {
+                g_vk->invalidate_mapped_ranges(pc.gpu_written.data(),
+                                               static_cast<uint32_t>(pc.gpu_written.size()));
+            }
+        }
         const int64_t done_ns = mono_now_ns();
         const int64_t wait_ms = (done_ns - wait_start) / 1'000'000LL;
         if (status == 4 && pc.fence != VK_NULL_HANDLE && wait_ms >= 400) {
@@ -708,6 +794,12 @@ void completion_thread_main() {
             std::lock_guard lock(g_cq_mtx);
             g_completed_seq.store(pc.seq, std::memory_order_release);
         }
+        // 0.1.311 task 4 (wired by the task-4 wiring follow-up): drain the heap retirement queue now
+        // that the GPU has passed this sequence, so a burst of makeAliasable calls becomes reusable
+        // without waiting for the next resource creation or the ~10 s log_stats() drain. drain_retired()
+        // takes g_mtx itself and is a no-op when nothing was ever placed. Order here is fence wait ->
+        // Task 3 invalidate (above) -> g_completed_seq.store -> drain.
+        heapmem::drain_retired();
         g_done_cv.notify_all();
 
         for (const auto& s : pc.sync.signals) {
@@ -774,6 +866,16 @@ void enqueue_completion(CypMTLCommandBuffer* cb, VkFence fence, uint64_t batch =
         if (it != g_cbsync.end()) {
             pc.sync = std::move(it->second);
             g_cbsync.erase(it);
+        }
+    }
+    {
+        // The GPU-written non-coherent ranges recorded while this command buffer was encoded (0.1.311 task 3).
+        std::lock_guard lock(g_gpu_written_mtx);
+        auto it = g_cb_gpu_written.find(cb);
+        if (it != g_cb_gpu_written.end()) {
+            pc.gpu_written = std::move(it->second.ranges);
+            pc.gpu_written_overflow = it->second.overflow;
+            g_cb_gpu_written.erase(it);
         }
     }
     {

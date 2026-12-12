@@ -30,14 +30,19 @@ struct MarkerSettings {
     bool heap_aliasing = false;    //   ... with the word "alias": makeAliasable gives memory back to the heap
     bool texture_pool = true;      // cyport_no_texture_pool = false: one allocation per texture (P10)
     bool shader_modules_on_disk = true;  // cyport_keep_shader_modules = false: every function keeps its VkShaderModule
-    bool async_render_pso = false;  // cyport_async_pso_compile = true: render PSOs compiled by the pool (experiment)
+    bool async_render_pso = false;  // 0.1.312 hotfix 3b: off by default again until boot is verified (was on by default since 0.1.310); marker cyport_async_pso_compile turns it on
     bool pipeline_library = true;   // cyport_no_pipeline_library = false: no pipeline-library fast link (0.1.270)
     bool compute_precompile = true; // cyport_no_compute_precompile = false: compute pipelines only at first dispatch
     // cyport_relaxed_precision: RelaxedPrecision FP16 ALU pass on Arm Mali-G925 (2x FP16 FMA throughput + half-width
     // Valhall registers) across all fragment and compute shaders while spirv_relaxed.cpp keeps vertex shaders,
     // coordinates, addresses, comparisons, derivatives, and out-of-range constants in full FP32.
+    // Default (no file) since 0.1.311 is fragment-safe ("fs"): compute shaders stay FP32, because FP16 overflow
+    // (Inf/NaN above 65504) in imageStore / bloom writes corrupts the HDR pyramid. Words in the file: "all" =
+    // fragment + compute (the pre-0.1.311 default), "fragment-safe" = fragment only, "off"/"none" = off, "fs"/"cs"
+    // = that stage, anything else = shader tags or tag prefixes. A module that executes OpImageWrite stays FP32
+    // unless its tag is listed explicitly. An empty file still means every fragment and compute shader.
     bool relaxed_precision = true;
-    std::string relaxed_shaders = "fs cs";
+    std::string relaxed_shaders = "fs";
     uint32_t sync_test_sites = 0;   // cyport_sync_test words (MetalDebugOptions::sync_test_sites)
     bool sync_test_serial = false;  //   ... the word "serial"
     bool depth_clamp = true;        // cyport_no_depth_clamp = false: setDepthClipMode:Clamp ignored

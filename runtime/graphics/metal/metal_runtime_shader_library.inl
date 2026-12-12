@@ -437,6 +437,28 @@ void* dev_new_library_with_source(CypMTLDevice*, objc::SEL, void* src_nsstr, voi
                     CYP_LOGW(kTag, "newLibraryWithSource: no implementation for %s, using a no-op stub", kf.name);
                     fn.bitcode = make_stub_spirv_bytes(kf.stage);
                 }
+                // 0.1.309: give the synthesized function a hash (FNV-1a of stage/name/bitcode, the same
+                // inputs function_key uses for lib_key). parse_metallib fills hash from the metallib's HASH
+                // record, but these functions are built here and kept hash 0, so all four render as
+                // cs:000000000000 in GPU-top rows and fault dumps and forensics cannot tell CopyBufferCompute
+                // from ClearBufferCompute (0.1.308 breadcrumbs log: dispatchThreads cs:000000000000 tg=32x1x1,
+                // ~13/frame, binding buffers 28/29/30 exactly as the helpers declare). Tag only: the hash is
+                // not part of any cache key (those use function_key), so the function itself is unchanged.
+                {
+                    uint64_t h = 0xcbf29ce484222325ULL;
+                    const auto mix = [&h](const void* p, size_t n) {
+                        const auto* b = static_cast<const uint8_t*>(p);
+                        for (size_t i = 0; i < n; ++i) {
+                            h ^= b[i];
+                            h *= 0x100000001b3ULL;
+                        }
+                    };
+                    const uint8_t st = static_cast<uint8_t>(fn.stage);
+                    mix(&st, 1);
+                    mix(fn.name.data(), fn.name.size());
+                    mix(fn.bitcode.data(), fn.bitcode.size());
+                    std::memcpy(fn.hash.data(), &h, sizeof(h));
+                }
                 lib->parsed.functions.push_back(std::move(fn));
             }
         }
